@@ -1,0 +1,25 @@
+# VCS and editor state
+.git
+.gitignore
+.idea
+.vscode
+
+# Local build outputs and test artifacts (the image builds from source)
+bin/
+build/
+test-artifacts/
+
+# Docs, deployment and tooling not needed inside the image
+docs/
+deploy/
+scripts/
+tools/
+configs/
+examples/
+test/
+*.md
+LICENSE
+
+# Docker files themselves
+Dockerfile
+.dockerignore

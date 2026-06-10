@@ -28,12 +28,17 @@ message ProduceRequest {
   int32 acks = 3; // 0 = no ack, 1 = leader ack, -1 = all ISR ack
   int32 timeout_ms = 4; // timeout for acks
   repeated Message records = 5; // New: messages with headers support
+  int32 partition = 6; // target partition
+  string producer_id = 7; // idempotent producer session ID (empty = non-idempotent)
+  int64 base_sequence = 8; // sequence number of the first message in this request
+  int32 compression_codec = 9; // codec of message VALUES: 0=none, 1=gzip, 2=snappy, 3=lz4
 }
 
 // Example: ProduceResponse represents a response to a produce request.
 message ProduceResponse {
   int32 partition = 1;
   int64 offset = 2;
+  string error = 3;
 }
 
 // ConsumeRequest represents a request to consume messages.
@@ -41,12 +46,15 @@ message ConsumeRequest {
   string topic = 1;
   int32 partition = 2;
   int64 offset = 3;
+  int64 max_bytes = 4; // 0 = server default
+  int32 max_wait_ms = 5; // long-poll: wait up to this long for data (0 = return immediately)
 }
 
 // ConsumeResponse represents a response to a consume request.
 message ConsumeResponse {
   repeated bytes messages = 1; // Legacy: raw message bytes
   repeated Message records = 2; // New: messages with headers support
+  int64 high_watermark = 3; // last committed offset + 1; reads never go past this
 }
 
 // MetadataRequest represents a request for cluster metadata.
@@ -66,6 +74,8 @@ message PartitionMetadata {
   int32 id = 2;
   string leader = 3;
   repeated string replicas = 4;
+  int32 leader_epoch = 5;
+  repeated string isr = 6; // in-sync replica broker IDs
 }
 
 // TopicMetadata represents metadata for a topic.
@@ -182,6 +192,7 @@ message ReplicaFetchRequest {
   int64 fetch_offset = 3;
   int64 max_bytes = 4;
   string replica_id = 5;
+  int32 leader_epoch = 6; // epoch the follower believes is current; fenced if stale
 }
 
 message ReplicaFetchResponse {
@@ -191,6 +202,7 @@ message ReplicaFetchResponse {
   int64 log_end_offset = 4;
   repeated LogRecord records = 5;
   string error = 6;
+  int32 leader_epoch = 7; // leader's current epoch
 }
 
 message LogRecord {
@@ -216,6 +228,80 @@ message ReplicaHeartbeatResponse {
   string error = 4;
 }
 
+// PartitionStatus is a leader's report of one partition's replication state,
+// carried inside broker heartbeats so the controller can track ISR.
+message PartitionStatus {
+  string topic = 1;
+  int32 partition = 2;
+  int32 leader_epoch = 3;
+  int64 log_end_offset = 4;
+  int64 high_watermark = 5;
+  repeated string isr = 6;
+}
+
+// BrokerHeartbeatRequest is sent by every broker to the controller (Raft
+// leader) for liveness tracking and ISR reporting.
+message BrokerHeartbeatRequest {
+  string node_id = 1;
+  string broker_addr = 2;
+  repeated PartitionStatus partitions = 3;
+}
+
+message BrokerHeartbeatResponse {
+  bool success = 1;
+  string error = 2;
+  bool is_leader = 3; // whether the receiver is the controller
+  string leader_address = 4; // raft address of the controller if known
+}
+
+// FindCoordinator locates the broker that coordinates a consumer group
+// (the leader of the group's partition of the internal offsets topic).
+message FindCoordinatorRequest {
+  string group_id = 1;
+}
+
+message FindCoordinatorResponse {
+  string coordinator_id = 1;
+  string coordinator_addr = 2; // client address of the coordinator
+  string error = 3;
+}
+
+message DeleteTopicRequest {
+  string topic_name = 1;
+}
+
+message DeleteTopicResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// OffsetForLeaderEpoch lets a follower find where an epoch's records end on
+// the leader, for precise divergence truncation (KIP-101 style).
+message OffsetForLeaderEpochRequest {
+  string topic = 1;
+  int32 partition = 2;
+  int32 leader_epoch = 3; // epoch the follower last knew
+}
+
+message OffsetForLeaderEpochResponse {
+  int32 leader_epoch = 1; // largest leader epoch <= requested
+  int64 end_offset = 2;   // first offset of the NEXT epoch (exclusive end)
+  string error = 3;
+}
+
+// ReassignPartition moves a partition's replica set; the controller drives
+// the transition.
+message ReassignPartitionRequest {
+  string topic = 1;
+  int32 partition = 2;
+  repeated string replicas = 3; // new replica set; first entry is preferred leader
+}
+
+message ReassignPartitionResponse {
+  bool success = 1;
+  string error = 2;
+}
+
 // Cluster membership messages
 message JoinClusterRequest {
   string node_id = 1;
@@ -228,6 +314,24 @@ message JoinClusterResponse {
   string error = 2;
   string leader_address = 3;
   bool is_leader = 4;
+}
+
+// SaslAuthenticateRequest authenticates a connection. When the broker has
+// SASL enabled this must be the first request on every connection.
+// PLAIN uses username/password in one round. SCRAM-SHA-256 carries the
+// client-first / client-final messages in auth_bytes over two rounds.
+message SaslAuthenticateRequest {
+  string mechanism = 1; // "PLAIN" or "SCRAM-SHA-256"
+  string username = 2;
+  string password = 3;
+  bytes auth_bytes = 4; // SCRAM message payload
+}
+
+message SaslAuthenticateResponse {
+  bool success = 1;
+  string error = 2;
+  bytes auth_bytes = 3; // SCRAM server message payload
+  bool challenge = 4;   // true when another SASL round is required
 }
 
 message Request {
@@ -244,6 +348,9 @@ message Request {
     LeaveGroupRequest leave_group_request = 10;
     ReplicaFetchRequest replica_fetch_request = 11;
     ReplicaHeartbeatRequest replica_heartbeat_request = 12;
+    SaslAuthenticateRequest sasl_authenticate_request = 13;
+    FindCoordinatorRequest find_coordinator_request = 14;
+    DeleteTopicRequest delete_topic_request = 15;
   }
 }
 
@@ -261,6 +368,9 @@ message Response {
     LeaveGroupResponse leave_group_response = 10;
     ReplicaFetchResponse replica_fetch_response = 11;
     ReplicaHeartbeatResponse replica_heartbeat_response = 12;
+    SaslAuthenticateResponse sasl_authenticate_response = 13;
+    FindCoordinatorResponse find_coordinator_response = 14;
+    DeleteTopicResponse delete_topic_response = 15;
   }
 }
 
@@ -279,4 +389,9 @@ service GofkaService {
   rpc ReplicaFetch(ReplicaFetchRequest) returns (ReplicaFetchResponse);
   rpc ReplicaHeartbeat(ReplicaHeartbeatRequest) returns (ReplicaHeartbeatResponse);
   rpc JoinCluster(JoinClusterRequest) returns (JoinClusterResponse);
+  rpc BrokerHeartbeat(BrokerHeartbeatRequest) returns (BrokerHeartbeatResponse);
+  rpc FindCoordinator(FindCoordinatorRequest) returns (FindCoordinatorResponse);
+  rpc DeleteTopic(DeleteTopicRequest) returns (DeleteTopicResponse);
+  rpc OffsetForLeaderEpoch(OffsetForLeaderEpochRequest) returns (OffsetForLeaderEpochResponse);
+  rpc ReassignPartition(ReassignPartitionRequest) returns (ReassignPartitionResponse);
 }

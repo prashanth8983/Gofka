@@ -11,8 +11,14 @@ import (
 
 	"github.com/prashanth8983/gofka/pkg/broker"
 	"github.com/prashanth8983/gofka/pkg/logger"
+	"github.com/prashanth8983/gofka/pkg/security"
 	"go.uber.org/zap"
 )
+
+// version is the broker release version. Override at build time with:
+//
+//	go build -ldflags "-X main.version=<version>" ./cmd/gofka-broker
+var version = "1.0.0-rc1"
 
 func main() {
 	var nodeID string
@@ -24,6 +30,11 @@ func main() {
 	var bootstrap bool
 	var logLevel string
 	var logEncoding string
+	var minInsyncReplicas int
+	var replicationFactor int
+	var tlsCert, tlsKey, tlsCA string
+	var tlsRequireClientCert bool
+	var usersFile string
 
 	flag.StringVar(&nodeID, "node.id", "gofka-1", "Node ID")
 	flag.StringVar(&addr, "addr", ":9092", "Broker address")
@@ -34,7 +45,23 @@ func main() {
 	flag.BoolVar(&bootstrap, "bootstrap", false, "Bootstrap the cluster")
 	flag.StringVar(&logLevel, "log.level", "info", "Log level: debug, info, warn, error")
 	flag.StringVar(&logEncoding, "log.encoding", "console", "Log encoding: json, console")
+	flag.IntVar(&minInsyncReplicas, "min.insync.replicas", 1, "Minimum ISR size for acks=all produces")
+	flag.IntVar(&replicationFactor, "default.replication.factor", 1, "Replication factor for auto-created topics")
+	flag.StringVar(&tlsCert, "tls.cert", "", "TLS certificate file (enables TLS for client and gRPC listeners)")
+	flag.StringVar(&tlsKey, "tls.key", "", "TLS private key file")
+	flag.StringVar(&tlsCA, "tls.ca", "", "CA certificate for verifying peers")
+	flag.BoolVar(&tlsRequireClientCert, "tls.client.auth", false, "Require client certificates (mutual TLS)")
+	flag.StringVar(&usersFile, "sasl.users", "", "Users JSON file; enables SASL (PLAIN/SCRAM-SHA-256) authentication and ACLs")
+	var produceByteRate, fetchByteRate int64
+	flag.Int64Var(&produceByteRate, "quota.produce.bytes", 0, "Per-principal produce byte rate per second (0 = unlimited)")
+	flag.Int64Var(&fetchByteRate, "quota.fetch.bytes", 0, "Per-principal fetch byte rate per second (0 = unlimited)")
+	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("gofka-broker %s\n", version)
+		os.Exit(0)
+	}
 
 	// Initialize logger before anything else so all components use the right level
 	logger.Init(logger.Config{
@@ -53,7 +80,24 @@ func main() {
 	)
 
 	// Create broker
-	b, err := broker.NewBroker(nodeID, addr, logDir, raftAddr, raftDir)
+	b, err := broker.NewBrokerWithConfig(&broker.Config{
+		NodeID:                   nodeID,
+		Addr:                     addr,
+		LogDir:                   logDir,
+		RaftAddr:                 raftAddr,
+		RaftDir:                  raftDir,
+		MinInsyncReplicas:        int32(minInsyncReplicas),
+		DefaultReplicationFactor: int32(replicationFactor),
+		TLS: security.TLSOptions{
+			CertFile:          tlsCert,
+			KeyFile:           tlsKey,
+			CAFile:            tlsCA,
+			RequireClientCert: tlsRequireClientCert,
+		},
+		UsersFile:       usersFile,
+		ProduceByteRate: produceByteRate,
+		FetchByteRate:   fetchByteRate,
+	})
 	if err != nil {
 		logger.Fatal("Failed to create broker", zap.Error(err))
 	}

@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	gofkav1 "github.com/prashanth8983/gofka/api/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -18,14 +20,22 @@ type BrokerClient struct {
 	connections map[string]*grpc.ClientConn
 	clients     map[string]gofkav1.GofkaServiceClient
 	timeout     time.Duration
+
+	// tlsConfig, when non-nil, secures every outbound inter-broker
+	// connection (and presents this broker's certificate for mTLS when the
+	// config carries one). nil dials insecurely.
+	tlsConfig *tls.Config
 }
 
-// NewBrokerClient creates a new broker client
-func NewBrokerClient() *BrokerClient {
+// NewBrokerClient creates a new broker client. A nil tlsConfig dials other
+// brokers without transport security; a non-nil config enables TLS for all
+// inter-broker connections.
+func NewBrokerClient(tlsConfig *tls.Config) *BrokerClient {
 	return &BrokerClient{
 		connections: make(map[string]*grpc.ClientConn),
 		clients:     make(map[string]gofkav1.GofkaServiceClient),
 		timeout:     30 * time.Second,
+		tlsConfig:   tlsConfig,
 	}
 }
 
@@ -53,8 +63,12 @@ func (bc *BrokerClient) Connect(brokerAddr string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	creds := insecure.NewCredentials()
+	if bc.tlsConfig != nil {
+		creds = credentials.NewTLS(bc.tlsConfig)
+	}
 	conn, err := grpc.DialContext(ctx, brokerAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithBlock(),
 	)
 	if err != nil {
@@ -101,20 +115,32 @@ func (bc *BrokerClient) Close() error {
 	return lastErr
 }
 
-// FetchFromLeader fetches records from a leader broker
-func (bc *BrokerClient) FetchFromLeader(brokerAddr, topic string, partition int32, fetchOffset, maxBytes int64, replicaID string) (*gofkav1.ReplicaFetchResponse, error) {
+// client returns (connecting if needed) the gRPC client for a broker.
+func (bc *BrokerClient) client(brokerAddr string) (gofkav1.GofkaServiceClient, error) {
 	bc.mu.RLock()
 	client, exists := bc.clients[brokerAddr]
 	bc.mu.RUnlock()
 
-	if !exists {
-		// Try to connect
-		if err := bc.Connect(brokerAddr); err != nil {
-			return nil, fmt.Errorf("failed to connect to leader: %w", err)
-		}
-		bc.mu.RLock()
-		client = bc.clients[brokerAddr]
-		bc.mu.RUnlock()
+	if exists {
+		return client, nil
+	}
+	if err := bc.Connect(brokerAddr); err != nil {
+		return nil, err
+	}
+	bc.mu.RLock()
+	client = bc.clients[brokerAddr]
+	bc.mu.RUnlock()
+	if client == nil {
+		return nil, fmt.Errorf("no client for %s", brokerAddr)
+	}
+	return client, nil
+}
+
+// FetchFromLeader fetches records from a leader broker
+func (bc *BrokerClient) FetchFromLeader(brokerAddr, topic string, partition int32, fetchOffset, maxBytes int64, replicaID string, leaderEpoch int32) (*gofkav1.ReplicaFetchResponse, error) {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to leader: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), bc.timeout)
@@ -126,6 +152,7 @@ func (bc *BrokerClient) FetchFromLeader(brokerAddr, topic string, partition int3
 		FetchOffset: fetchOffset,
 		MaxBytes:    maxBytes,
 		ReplicaId:   replicaID,
+		LeaderEpoch: leaderEpoch,
 	}
 
 	resp, err := client.ReplicaFetch(ctx, req)
@@ -134,6 +161,197 @@ func (bc *BrokerClient) FetchFromLeader(brokerAddr, topic string, partition int3
 	}
 
 	return resp, nil
+}
+
+// SendBrokerHeartbeat reports liveness and led-partition status to the
+// controller.
+func (bc *BrokerClient) SendBrokerHeartbeat(brokerAddr string, req *gofkav1.BrokerHeartbeatRequest) (*gofkav1.BrokerHeartbeatResponse, error) {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to controller: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	resp, err := client.BrokerHeartbeat(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("broker heartbeat failed: %w", err)
+	}
+	return resp, nil
+}
+
+// CreateTopicOnBroker forwards a topic-creation request to another broker
+// (used to route creation to the controller).
+func (bc *BrokerClient) CreateTopicOnBroker(brokerAddr, topicName string, numPartitions, replicationFactor int32) error {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to controller: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.CreateTopic(ctx, &gofkav1.CreateTopicRequest{
+		TopicName:         topicName,
+		NumPartitions:     numPartitions,
+		ReplicationFactor: replicationFactor,
+	})
+	if err != nil {
+		return fmt.Errorf("create topic RPC failed: %w", err)
+	}
+	if !resp.Success {
+		return fmt.Errorf("create topic failed: %s", resp.Message)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Coordinator proxying: group-scoped requests received by a non-coordinator
+// broker are forwarded to the group's coordinator with these helpers. The
+// receiving side (grpcBrokerWrapper) always executes locally and returns a
+// "not coordinator" error instead of re-proxying, so forwarding cannot loop.
+// ---------------------------------------------------------------------------
+
+// CommitOffsetOnBroker forwards an offset commit to the group's coordinator.
+func (bc *BrokerClient) CommitOffsetOnBroker(brokerAddr, groupID, topic string, partition int32, offset int64, metadata string) error {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to coordinator: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.OffsetCommit(ctx, &gofkav1.OffsetCommitRequest{
+		GroupId:   groupID,
+		Topic:     topic,
+		Partition: partition,
+		Offset:    offset,
+		Metadata:  metadata,
+	})
+	if err != nil {
+		return fmt.Errorf("offset commit RPC failed: %w", err)
+	}
+	if !resp.Success {
+		return fmt.Errorf("offset commit failed on coordinator: %s", resp.Error)
+	}
+	return nil
+}
+
+// FetchOffsetFromBroker fetches a committed offset from the group's coordinator.
+func (bc *BrokerClient) FetchOffsetFromBroker(brokerAddr, groupID, topic string, partition int32) (int64, error) {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return -1, fmt.Errorf("failed to connect to coordinator: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.OffsetFetch(ctx, &gofkav1.OffsetFetchRequest{
+		GroupId:   groupID,
+		Topic:     topic,
+		Partition: partition,
+	})
+	if err != nil {
+		return -1, fmt.Errorf("offset fetch RPC failed: %w", err)
+	}
+	if resp.Error != "" {
+		return -1, fmt.Errorf("offset fetch failed on coordinator: %s", resp.Error)
+	}
+	return resp.Offset, nil
+}
+
+// JoinGroupOnBroker forwards a group join to the group's coordinator.
+func (bc *BrokerClient) JoinGroupOnBroker(brokerAddr string, req *gofkav1.JoinGroupRequest) (*gofkav1.JoinGroupResponse, error) {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to coordinator: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.JoinGroup(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("join group RPC failed: %w", err)
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("join group failed on coordinator: %s", resp.Error)
+	}
+	return resp, nil
+}
+
+// SyncGroupOnBroker forwards a group sync to the group's coordinator.
+func (bc *BrokerClient) SyncGroupOnBroker(brokerAddr, groupID, memberID string, generation int32) (*gofkav1.SyncGroupResponse, error) {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to coordinator: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.SyncGroup(ctx, &gofkav1.SyncGroupRequest{
+		GroupId:    groupID,
+		MemberId:   memberID,
+		Generation: generation,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sync group RPC failed: %w", err)
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("sync group failed on coordinator: %s", resp.Error)
+	}
+	return resp, nil
+}
+
+// HeartbeatOnBroker forwards a consumer heartbeat to the group's coordinator.
+func (bc *BrokerClient) HeartbeatOnBroker(brokerAddr, groupID, memberID string, generation int32) error {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to coordinator: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.Heartbeat(ctx, &gofkav1.HeartbeatRequest{
+		GroupId:    groupID,
+		MemberId:   memberID,
+		Generation: generation,
+	})
+	if err != nil {
+		return fmt.Errorf("heartbeat RPC failed: %w", err)
+	}
+	if !resp.Success {
+		return fmt.Errorf("heartbeat failed on coordinator: %s", resp.Error)
+	}
+	return nil
+}
+
+// LeaveGroupOnBroker forwards a group leave to the group's coordinator.
+func (bc *BrokerClient) LeaveGroupOnBroker(brokerAddr, groupID, memberID string) error {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to coordinator: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.LeaveGroup(ctx, &gofkav1.LeaveGroupRequest{
+		GroupId:  groupID,
+		MemberId: memberID,
+	})
+	if err != nil {
+		return fmt.Errorf("leave group RPC failed: %w", err)
+	}
+	if !resp.Success {
+		return fmt.Errorf("leave group failed on coordinator: %s", resp.Error)
+	}
+	return nil
 }
 
 // SendHeartbeatToLeader sends a heartbeat to the leader

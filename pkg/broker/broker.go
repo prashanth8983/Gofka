@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -9,12 +10,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	gofkav1 "github.com/prashanth8983/gofka/api/v1"
+	"github.com/prashanth8983/gofka/pkg/compression"
 	"github.com/prashanth8983/gofka/pkg/crc"
 	"github.com/prashanth8983/gofka/pkg/health"
 	"github.com/prashanth8983/gofka/pkg/kraft"
@@ -24,10 +27,11 @@ import (
 	"github.com/prashanth8983/gofka/pkg/metrics"
 	"github.com/prashanth8983/gofka/pkg/network"
 	"github.com/prashanth8983/gofka/pkg/network/protocol"
-	"github.com/prashanth8983/gofka/pkg/storage"
+	"github.com/prashanth8983/gofka/pkg/security"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 // Broker handles message processing and storage.
@@ -39,7 +43,6 @@ type Broker struct {
 
 	// Components
 	logs          map[string]*log.Log
-	storage       *storage.DiskStorage
 	server        *network.Server
 	grpcServer    *grpc.Server
 	consensus     *kraft.Consensus
@@ -52,20 +55,71 @@ type Broker struct {
 	crcValidator             *crc.MessageCRC
 	healthService            *health.Service
 	metricsServer            *http.Server
+	producerState            *producerStateManager
+	controller               *controllerState
+	serverTLS                *tls.Config
+	// clientTLS secures outbound inter-broker connections when TLS is
+	// enabled (nil otherwise). It must be set before NewReplicaManager(b)
+	// is called, because the ReplicaManager's BrokerClient captures it.
+	clientTLS     *tls.Config
+	authenticator *security.Authenticator
 
 	// Configuration
-	addr               string
-	logDir             string
-	raftAddr           string
-	raftDir            string
-	nodeID             string
-	minInsyncReplicas  int32
-	defaultAcks        int32
-	defaultTimeoutMs   int32
+	addr                     string
+	logDir                   string
+	raftAddr                 string
+	raftDir                  string
+	nodeID                   string
+	minInsyncReplicas        int32
+	defaultAcks              int32
+	defaultTimeoutMs         int32
+	defaultReplicationFactor int32
+	maxMessageBytes          int
 }
 
-// NewBroker creates a new Broker instance.
+// Config holds broker construction options beyond the basic addresses.
+type Config struct {
+	NodeID   string
+	Addr     string
+	LogDir   string
+	RaftAddr string
+	RaftDir  string
+
+	// MinInsyncReplicas is the minimum ISR size required for acks=all
+	// produces to succeed.
+	MinInsyncReplicas int32
+	// DefaultReplicationFactor is used for auto-created topics.
+	DefaultReplicationFactor int32
+	// MaxMessageBytes caps individual message size (default 1MB).
+	MaxMessageBytes int
+
+	// TLS configures encryption of the client listener and gRPC server.
+	TLS security.TLSOptions
+	// UsersFile enables SASL (PLAIN/SCRAM-SHA-256) authentication + ACLs
+	// when non-empty.
+	UsersFile string
+
+	// ProduceByteRate / FetchByteRate cap per-principal throughput
+	// (bytes/sec, 0 = unlimited).
+	ProduceByteRate int64
+	FetchByteRate   int64
+}
+
+// NewBroker creates a new Broker instance with default configuration.
 func NewBroker(nodeID, addr, logDir, raftAddr, raftDir string) (*Broker, error) {
+	return NewBrokerWithConfig(&Config{
+		NodeID:   nodeID,
+		Addr:     addr,
+		LogDir:   logDir,
+		RaftAddr: raftAddr,
+		RaftDir:  raftDir,
+	})
+}
+
+// NewBrokerWithConfig creates a new Broker instance.
+func NewBrokerWithConfig(cfg *Config) (*Broker, error) {
+	nodeID, addr := cfg.NodeID, cfg.Addr
+	logDir, raftAddr, raftDir := cfg.LogDir, cfg.RaftAddr, cfg.RaftDir
 	// Initialize structured logging
 	logger.Init(logger.Config{
 		Level:      "info",
@@ -93,25 +147,63 @@ func NewBroker(nodeID, addr, logDir, raftAddr, raftDir string) (*Broker, error) 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	b := &Broker{
-		ctx:               ctx,
-		cancel:            cancel,
-		logs:              make(map[string]*log.Log),
-		addr:              addr,
-		logDir:            logDir,
-		raftAddr:          raftAddr,
-		raftDir:           raftDir,
-		nodeID:            nodeID,
-		minInsyncReplicas: 1, // Default: at least 1 replica (leader) must ack
-		defaultAcks:       1, // Default: wait for leader ack only
-		defaultTimeoutMs:  5000, // Default: 5 second timeout
-		crcValidator:      crc.NewMessageCRC(),
-		healthService:     health.NewService(5 * time.Second),
+		ctx:                      ctx,
+		cancel:                   cancel,
+		logs:                     make(map[string]*log.Log),
+		addr:                     addr,
+		logDir:                   logDir,
+		raftAddr:                 raftAddr,
+		raftDir:                  raftDir,
+		nodeID:                   nodeID,
+		minInsyncReplicas:        1,    // Default: at least 1 replica (leader) must ack
+		defaultAcks:              1,    // Default: wait for leader ack only
+		defaultTimeoutMs:         5000, // Default: 5 second timeout
+		defaultReplicationFactor: 1,
+		maxMessageBytes:          1024 * 1024, // 1MB, like Kafka's message.max.bytes
+		crcValidator:             crc.NewMessageCRC(),
+		healthService:            health.NewService(5 * time.Second),
+		producerState:            newProducerStateManager(),
+		controller:               newControllerState(),
 	}
 
-	storage, err := storage.NewDiskStorage(logDir)
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("failed to create disk storage: %w", err)
+	// Apply optional configuration.
+	if cfg.MinInsyncReplicas > 0 {
+		b.minInsyncReplicas = cfg.MinInsyncReplicas
+	}
+	if cfg.DefaultReplicationFactor > 0 {
+		b.defaultReplicationFactor = cfg.DefaultReplicationFactor
+	}
+	if cfg.MaxMessageBytes > 0 {
+		b.maxMessageBytes = cfg.MaxMessageBytes
+	}
+	if cfg.TLS.Enabled() {
+		tlsConfig, err := cfg.TLS.ServerConfig()
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("failed to load TLS configuration: %w", err)
+		}
+		b.serverTLS = tlsConfig
+
+		// Inter-broker (client-side) TLS: replication fetches, coordinator
+		// proxying, and cluster joins all dial other brokers' gRPC ports,
+		// which require TLS once the cluster runs with --tls.cert. When
+		// mutual TLS is required, ClientConfig() also presents this
+		// broker's own certificate.
+		clientTLS, err := cfg.TLS.ClientConfig()
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("failed to load inter-broker TLS configuration: %w", err)
+		}
+		b.clientTLS = clientTLS
+	}
+	if cfg.UsersFile != "" {
+		auth, err := security.LoadAuthenticator(cfg.UsersFile)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("failed to load users file: %w", err)
+		}
+		b.authenticator = auth
+		logger.Info("SASL/PLAIN authentication enabled", zap.String("users_file", cfg.UsersFile))
 	}
 
 	// Extract port from addr for network server
@@ -127,7 +219,12 @@ func NewBroker(nodeID, addr, logDir, raftAddr, raftDir string) (*Broker, error) 
 			}
 		}
 	}
-	server := network.NewServer(b, port)
+	server := network.NewServerWithConfig(b, port, network.ServerConfig{
+		TLS:             b.serverTLS,
+		Auth:            b.authenticator,
+		ProduceByteRate: cfg.ProduceByteRate,
+		FetchByteRate:   cfg.FetchByteRate,
+	})
 
 	fsm := kraft.NewFSM()
 	consensus, err := kraft.NewConsensus(nodeID, raftAddr, raftDir, fsm, false) // No cleanup needed for broker
@@ -136,7 +233,6 @@ func NewBroker(nodeID, addr, logDir, raftAddr, raftDir string) (*Broker, error) 
 		return nil, fmt.Errorf("failed to create consensus: %w", err)
 	}
 
-	b.storage = storage
 	b.server = server
 	b.consensus = consensus
 	b.metadataStore = fsm.MetadataStore()
@@ -221,6 +317,13 @@ func (b *Broker) Start(bootstrap bool, peers []string) error {
 		go b.attemptJoinCluster(peers)
 	}
 
+	// Start controller loops: broker heartbeats, failover monitoring, and
+	// producer-session expiry.
+	b.startControllerLoops()
+
+	// Start the periodic metrics publisher.
+	b.startMetricsLoop()
+
 	logger.Info("Broker started successfully",
 		zap.String("broker_id", b.nodeID),
 		zap.String("addr", b.addr),
@@ -256,7 +359,11 @@ func (b *Broker) startGRPCServer() error {
 		return fmt.Errorf("failed to listen on %s: %w", grpcAddr, err)
 	}
 
-	b.grpcServer = grpc.NewServer()
+	var grpcOpts []grpc.ServerOption
+	if b.serverTLS != nil {
+		grpcOpts = append(grpcOpts, grpc.Creds(credentials.NewTLS(b.serverTLS)))
+	}
+	b.grpcServer = grpc.NewServer(grpcOpts...)
 	gofkav1.RegisterGofkaServiceServer(b.grpcServer, &grpcBrokerWrapper{broker: b})
 
 	go func() {
@@ -269,13 +376,38 @@ func (b *Broker) startGRPCServer() error {
 	return nil
 }
 
-// attemptJoinCluster tries to join an existing cluster
+// attemptJoinCluster tries to join an existing cluster, retrying until it
+// succeeds or a deadline passes. A single pass can fail transiently (the
+// bootstrap node may still be electing itself, or its gRPC server may not be
+// listening yet); without retries one unlucky pass left the broker
+// permanently outside the cluster.
 func (b *Broker) attemptJoinCluster(peers []string) {
 	logger.Info("Attempting to join cluster", zap.Strings("peers", peers))
 
 	// Wait a bit for the network server to be fully ready
 	time.Sleep(2 * time.Second)
 
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		if b.tryJoinCluster(peers) {
+			return
+		}
+		if time.Now().After(deadline) {
+			logger.Warn("Could not join cluster through any peer; giving up")
+			return
+		}
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// tryJoinCluster makes one pass over the peers, attempting a gRPC
+// JoinCluster against each (following a leader redirect if offered). It
+// returns true once this node has been added as a Raft voter.
+func (b *Broker) tryJoinCluster(peers []string) bool {
 	// Try each peer to find the leader
 	for _, peerRaftAddr := range peers {
 		if peerRaftAddr == "" {
@@ -291,8 +423,9 @@ func (b *Broker) attemptJoinCluster(peers []string) {
 
 		logger.Debug("Sending join request", zap.String("broker_addr", brokerAddr))
 
-		// Use the broker client to send join request
-		client := NewBrokerClient()
+		// Use the broker client to send join request (carries inter-broker
+		// TLS credentials when the cluster runs with TLS enabled).
+		client := NewBrokerClient(b.clientTLS)
 		defer client.Close()
 
 		if err := client.Connect(brokerAddr); err != nil {
@@ -318,7 +451,7 @@ func (b *Broker) attemptJoinCluster(peers []string) {
 
 		if resp.Success {
 			logger.Info("Successfully joined cluster", zap.String("via", brokerAddr))
-			return
+			return true
 		}
 
 		// If not the leader, try the leader address
@@ -334,18 +467,16 @@ func (b *Broker) attemptJoinCluster(peers []string) {
 
 			logger.Debug("Retrying join request to leader", zap.String("leader_addr", leaderGrpcAddr))
 
-			// Create new client for leader
-			leaderClient := NewBrokerClient()
+			// Create new client for leader (same inter-broker credentials).
+			leaderClient := NewBrokerClient(b.clientTLS)
 			defer leaderClient.Close()
 
-			leaderConn, err := grpc.Dial(leaderGrpcAddr, grpc.WithInsecure(), grpc.WithBlock(), grpc.WithTimeout(10*time.Second))
-			if err != nil {
+			if err := leaderClient.Connect(leaderGrpcAddr); err != nil {
 				logger.Warn("Failed to connect to leader", zap.String("addr", leaderGrpcAddr), zap.Error(err))
 				continue
 			}
-			defer leaderConn.Close()
 
-			leaderGrpcClient := gofkav1.NewGofkaServiceClient(leaderConn)
+			leaderGrpcClient := leaderClient.clients[leaderGrpcAddr]
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
@@ -362,7 +493,7 @@ func (b *Broker) attemptJoinCluster(peers []string) {
 
 			if leaderResp.Success {
 				logger.Info("Successfully joined cluster via leader", zap.String("leader_addr", leaderGrpcAddr))
-				return
+				return true
 			}
 
 			logger.Warn("Leader join failed", zap.String("error", leaderResp.Error))
@@ -372,7 +503,7 @@ func (b *Broker) attemptJoinCluster(peers []string) {
 		logger.Warn("Join failed", zap.String("addr", brokerAddr), zap.String("error", resp.Error))
 	}
 
-	logger.Warn("Could not join cluster through any peer")
+	return false
 }
 
 // convertRaftAddrToBrokerAddr converts Raft address to gRPC broker address
@@ -454,6 +585,21 @@ func (b *Broker) Stop() error {
 		}
 	}
 
+	// Flush and close all partition logs so every acked record is durable
+	// before the process exits.
+	b.mu.Lock()
+	logs := make([]*log.Log, 0, len(b.logs))
+	for _, l := range b.logs {
+		logs = append(logs, l)
+	}
+	b.logs = make(map[string]*log.Log)
+	b.mu.Unlock()
+	for _, l := range logs {
+		if err := l.Close(); err != nil {
+			logger.Warn("Failed to close partition log", zap.Error(err))
+		}
+	}
+
 	return nil
 }
 
@@ -487,13 +633,46 @@ func (b *Broker) getOrCreateLogForPartition(topic string, partition int32) (*log
 	}
 
 	logDir := filepath.Join(b.logDir, topic, fmt.Sprintf("partition-%d", partition))
-	newLog, err := log.NewLog(logDir)
+	newLog, err := log.NewLogWithConfig(logDir, b.logConfigForTopic(topic))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create new log: %w", err)
 	}
 
 	b.logs[key] = newLog
 	return newLog, nil
+}
+
+// logConfigForTopic builds a LogConfig from the topic's replicated config,
+// falling back to broker defaults for unset keys.
+func (b *Broker) logConfigForTopic(topic string) *log.LogConfig {
+	cfg := log.DefaultLogConfig()
+	t, ok := b.metadataStore.GetTopic(topic)
+	if !ok {
+		return cfg
+	}
+	cfg.SegmentMaxBytes = t.ConfigInt64(metadata.ConfigSegmentBytes, cfg.SegmentMaxBytes)
+	cfg.RetentionBytes = t.ConfigInt64(metadata.ConfigRetentionBytes, cfg.RetentionBytes)
+	if ms := t.ConfigInt64(metadata.ConfigRetentionMs, -1); ms >= 0 {
+		cfg.RetentionAge = time.Duration(ms) * time.Millisecond
+	}
+	cfg.CleanupPolicy = t.ConfigString(metadata.ConfigCleanupPolicy, cfg.CleanupPolicy)
+	return cfg
+}
+
+// maxMessageBytesForTopic returns the effective message size cap for a topic.
+func (b *Broker) maxMessageBytesForTopic(topic string) int {
+	if t, ok := b.metadataStore.GetTopic(topic); ok {
+		return int(t.ConfigInt64(metadata.ConfigMaxMessageBytes, int64(b.maxMessageBytes)))
+	}
+	return b.maxMessageBytes
+}
+
+// minInsyncReplicasForTopic returns the effective min.insync.replicas.
+func (b *Broker) minInsyncReplicasForTopic(topic string) int32 {
+	if t, ok := b.metadataStore.GetTopic(topic); ok {
+		return int32(t.ConfigInt64(metadata.ConfigMinInsyncReplicas, int64(b.minInsyncReplicas)))
+	}
+	return b.minInsyncReplicas
 }
 
 // ProduceMessage handles message production through Raft consensus.
@@ -516,127 +695,241 @@ func (b *Broker) ProduceMessageWithAcks(topic string, message []byte, acks, time
 	return b.ProduceMessageWithAcksToPartition(topic, 0, message, acks, timeoutMs)
 }
 
-// ProduceMessageWithAcksToPartition handles message production to a specific partition with ack configuration
+// ProduceMessageWithAcksToPartition handles message production to a specific
+// partition. Replication is fetch-based (followers pull from the leader);
+// Raft carries only metadata. acks semantics:
+//
+//	 0/1 — return once the record is in the leader log
+//	-1   — return only after the full ISR has replicated the record (the
+//	       high-watermark has passed it), enforcing min.insync.replicas
 func (b *Broker) ProduceMessageWithAcksToPartition(topic string, partitionID int32, message []byte, acks, timeoutMs int32) (int64, error) {
-	// Auto-create topic and partition metadata if they don't exist
-	topicMeta, exists := b.metadataStore.GetTopic(topic)
-	if !exists {
-		// Create topic with default settings
-		topicMeta = &metadata.Topic{
-			Name:              topic,
-			NumPartitions:     1,
-			ReplicationFactor: 1,
-		}
-		b.metadataStore.AddTopic(topicMeta)
+	return b.ProduceIdempotent(topic, partitionID, message, acks, timeoutMs, "", 0)
+}
 
-		// Create partition 0
-		partition := &metadata.Partition{
-			TopicName: topic,
-			ID:        0,
-			Leader:    b.nodeID,
-			Replicas:  []string{b.nodeID},
-		}
-		b.metadataStore.AddPartition(partition)
+// ProduceFull implements the network.Broker produce entry point.
+func (b *Broker) ProduceFull(topic string, partition int32, message []byte, acks, timeoutMs int32, producerID string, sequence int64) (int64, error) {
+	offset, err := b.ProduceIdempotent(topic, partition, message, acks, timeoutMs, producerID, sequence)
+	if err == nil {
+		logger.LogProducedMessage(topic, partition, offset, len(message))
+		metrics.RecordProducedMessage(topic, partition, len(message))
+	}
+	return offset, err
+}
+
+// ProduceIdempotent produces an unkeyed record; see ProduceRecord.
+func (b *Broker) ProduceIdempotent(topic string, partitionID int32, message []byte, acks, timeoutMs int32, producerID string, sequence int64) (int64, error) {
+	return b.ProduceRecord(topic, partitionID, nil, message, acks, timeoutMs, producerID, sequence)
+}
+
+// ProduceRecord is the full produce path: keyed records (the key drives log
+// compaction), acks semantics, and optional idempotent producer
+// deduplication (producerID non-empty). The message value is stored
+// uncompressed (codec 0).
+func (b *Broker) ProduceRecord(topic string, partitionID int32, key, message []byte, acks, timeoutMs int32, producerID string, sequence int64) (int64, error) {
+	return b.ProduceRecordCompressed(topic, partitionID, key, message, 0, acks, timeoutMs, producerID, sequence)
+}
+
+// ProduceRecordCompressed is ProduceRecord for a value that the producer has
+// already compressed with the given codec (0=none, 1=gzip, 2=snappy, 3=lz4).
+// The compressed bytes are stored verbatim with the codec recorded in the
+// record envelope's attrs byte; the broker decompresses when serving
+// consumers. The max-message-size check applies to the compressed size,
+// since that is what is stored (and replicated).
+func (b *Broker) ProduceRecordCompressed(topic string, partitionID int32, key, message []byte, codec, acks, timeoutMs int32, producerID string, sequence int64) (int64, error) {
+	if codec < int32(log.CodecNone) || codec > int32(log.CodecLZ4) {
+		return 0, fmt.Errorf("invalid compression codec: %d (must be 0-3)", codec)
+	}
+	if maxBytes := b.maxMessageBytesForTopic(topic); len(message) > maxBytes {
+		return 0, fmt.Errorf("message size %d exceeds max message bytes %d", len(message), maxBytes)
+	}
+	if acks != 0 && acks != 1 && acks != -1 {
+		return 0, fmt.Errorf("invalid acks value: %d", acks)
 	}
 
-	// Validate partition exists
-	if partitionID >= topicMeta.NumPartitions {
+	// Auto-create topic on first produce.
+	topicMeta, exists := b.metadataStore.GetTopic(topic)
+	if !exists {
+		if err := b.CreateTopic(topic, 1); err != nil {
+			return 0, fmt.Errorf("failed to auto-create topic %s: %w", topic, err)
+		}
+		topicMeta, _ = b.metadataStore.GetTopic(topic)
+		if topicMeta == nil {
+			return 0, fmt.Errorf("topic %s not available yet", topic)
+		}
+	}
+
+	if partitionID < 0 || partitionID >= topicMeta.NumPartitions {
 		return 0, fmt.Errorf("partition %d does not exist for topic %s (has %d partitions)", partitionID, topic, topicMeta.NumPartitions)
 	}
 
-	// Check if partition metadata exists, create if needed
 	partition, _ := b.metadataStore.GetPartition(topic, partitionID)
 	if partition == nil {
-		// Create the partition metadata
-		partition = &metadata.Partition{
-			TopicName: topic,
-			ID:        partitionID,
-			Leader:    b.nodeID,
-			Replicas:  []string{b.nodeID},
-		}
-		b.metadataStore.AddPartition(partition)
+		return 0, fmt.Errorf("partition %s-%d metadata not available", topic, partitionID)
 	}
-
-	// Check if this broker is the leader for this partition
 	if partition.Leader != b.nodeID {
-		return 0, fmt.Errorf("not leader for partition %s-%d", topic, partitionID)
+		return 0, fmt.Errorf("not leader for partition %s-%d (leader is %s)", topic, partitionID, partition.Leader)
 	}
 
-	// Get the next offset for this topic-partition from the replicated state
-	offset := b.metadataStore.GetNextOffsetForPartition(topic, partitionID)
-
-	// Create a message replication command
-	msg := &metadata.Message{
-		Topic:     topic,
-		Partition: partitionID,
-		Offset:    offset,
-		Data:      message,
+	// For acks=all, refuse the write up front if the ISR is already too
+	// small — appending first would leave an uncommittable record.
+	if acks == -1 {
+		isr := b.replicationManager.GetISR(topic, partitionID)
+		if isr == nil {
+			// Leadership state may not have been reconciled yet (e.g. the
+			// topic was just created); sync up before rejecting.
+			b.replicationManager.Reconcile()
+			isr = b.replicationManager.GetISR(topic, partitionID)
+		}
+		if minISR := b.minInsyncReplicasForTopic(topic); int32(len(isr)) < minISR {
+			return 0, fmt.Errorf("not enough in-sync replicas: %d < %d", len(isr), minISR)
+		}
 	}
 
-	cmd, err := metadata.NewCommand("replicate_message", msg)
-	if err != nil {
-		return 0, fmt.Errorf("failed to create replication command: %w", err)
+	// Idempotence: answer duplicates with the original offset.
+	if producerID != "" {
+		dup, dupOffset, err := b.producerState.check(producerID, topic, partitionID, sequence)
+		if err != nil {
+			return 0, err
+		}
+		if dup {
+			return dupOffset, nil
+		}
 	}
 
-	// Apply through Raft consensus to replicate to all brokers
-	if err := b.consensus.Apply(cmd.ToBytes()); err != nil {
-		return 0, fmt.Errorf("failed to replicate message through consensus: %w", err)
-	}
-
-	// Also store locally for immediate availability (this will be consistent across all nodes)
-	log, err := b.getOrCreateLogForPartition(topic, partitionID)
+	plog, err := b.getOrCreateLogForPartition(topic, partitionID)
 	if err != nil {
 		return 0, fmt.Errorf("failed to get or create log: %w", err)
 	}
 
-	// Store the message in local log with the assigned offset
-	if _, err := log.Append(message); err != nil {
-		return 0, fmt.Errorf("failed to append to local log: %w", err)
+	offset, err := plog.AppendKeyedWithAttrs(key, message, log.AttrsWithCodec(0, byte(codec)))
+	if err != nil {
+		return 0, fmt.Errorf("failed to append to log: %w", err)
+	}
+	b.replicationManager.OnLeaderAppend(topic, partitionID)
+
+	if acks == -1 {
+		timeout := time.Duration(timeoutMs) * time.Millisecond
+		if timeout <= 0 {
+			timeout = time.Duration(b.defaultTimeoutMs) * time.Millisecond
+		}
+		if err := b.replicationManager.WaitForOffset(topic, partitionID, offset, timeout); err != nil {
+			// The record is in the leader log but not confirmed by the ISR;
+			// the producer must treat this as unacknowledged and may retry
+			// (idempotence makes the retry safe).
+			return 0, err
+		}
 	}
 
-	// Handle acks configuration
-	switch acks {
-	case 0:
-		// No ack required - return immediately
-		return offset, nil
-	case 1:
-		// Leader ack only - already written locally, return
-		return offset, nil
-	case -1:
-		// All ISR acks required - check ISR count
-		isr := b.replicationManager.GetISR(topic, partitionID)
-		if int32(len(isr)) < b.minInsyncReplicas {
-			return 0, fmt.Errorf("not enough in-sync replicas: %d < %d", len(isr), b.minInsyncReplicas)
-		}
-		// For now, just return since we're using Raft which ensures replication
-		return offset, nil
-	default:
-		// Invalid acks value
-		return 0, fmt.Errorf("invalid acks value: %d", acks)
+	if producerID != "" {
+		b.producerState.record(producerID, topic, partitionID, sequence, offset)
 	}
+
+	return offset, nil
 }
 
-// ConsumeMessage handles message consumption from replicated state.
-func (b *Broker) ConsumeMessage(topic string, partition int32, offset int64) ([]byte, error) {
-	// First try to get message from replicated state (available on all brokers)
-	if msg, found := b.metadataStore.GetMessageFromPartition(topic, partition, offset); found {
-		logger.LogConsumedMessage(topic, partition, offset, "")
-		metrics.RecordConsumedMessage(topic, partition, "", len(msg.Data))
-		return msg.Data, nil
+// decompressValue returns the original value of a stored record: if the
+// attrs byte carries a non-zero compression codec the value is decompressed,
+// otherwise it is returned as-is. A decompression failure means the record
+// is corrupt.
+func decompressValue(value []byte, attrs byte) ([]byte, error) {
+	codec := log.CodecFromAttrs(attrs)
+	if codec == log.CodecNone {
+		return value, nil
 	}
+	c, err := compression.NewCompressor(compression.CompressionType(codec))
+	if err != nil {
+		return nil, fmt.Errorf("corrupt record: unknown compression codec %d", codec)
+	}
+	out, err := c.Decompress(value)
+	if err != nil {
+		return nil, fmt.Errorf("corrupt record: decompression (codec %d) failed: %w", codec, err)
+	}
+	return out, nil
+}
 
-	// Fallback to local log for backwards compatibility
-	log, err := b.getOrCreateLogForPartition(topic, partition)
+// ConsumeMessage reads a single committed message from the local log. Reads
+// never go past the high-watermark, so consumers cannot observe records that
+// could still be lost in a leader failover. Compressed values are
+// decompressed before being returned.
+func (b *Broker) ConsumeMessage(topic string, partition int32, offset int64) ([]byte, error) {
+	plog, err := b.getOrCreateLogForPartition(topic, partition)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get or create log: %w", err)
 	}
 
-	data, err := log.Read(offset)
-	if err == nil {
-		logger.LogConsumedMessage(topic, partition, offset, "")
-		metrics.RecordConsumedMessage(topic, partition, "", len(data))
+	hw := b.replicationManager.GetHighWatermark(topic, partition)
+	if offset >= hw {
+		return nil, fmt.Errorf("offset %d out of range [, %d) (high watermark)", offset, hw)
 	}
-	return data, err
+
+	// Read the whole envelope (not just the value) so the attrs byte — and
+	// with it the compression codec — is available.
+	envelopes, _, err := plog.ReadBatch(offset, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(envelopes) == 0 {
+		return nil, log.ErrOffsetCompacted
+	}
+	recOffset, attrs, _, value, err := log.DecodeRecordWithAttrs(envelopes[0])
+	if err != nil {
+		return nil, fmt.Errorf("corrupt record while consuming %s-%d: %w", topic, partition, err)
+	}
+	if recOffset != offset {
+		// ReadBatch skipped forward past a compaction hole.
+		return nil, log.ErrOffsetCompacted
+	}
+
+	data, err := decompressValue(value, attrs)
+	if err != nil {
+		return nil, fmt.Errorf("while consuming %s-%d offset %d: %w", topic, partition, offset, err)
+	}
+	logger.LogConsumedMessage(topic, partition, offset, "")
+	metrics.RecordConsumedMessage(topic, partition, "", len(data))
+	return data, nil
+}
+
+// ConsumeBatch reads up to maxBytes of committed messages starting at
+// offset. Returns the message values, the partition high-watermark, and an
+// error. An offset at or past the HW returns an empty batch (not an error).
+// Offsets removed by compaction are skipped.
+func (b *Broker) ConsumeBatch(topic string, partition int32, offset int64, maxBytes int64) ([][]byte, int64, error) {
+	plog, err := b.getOrCreateLogForPartition(topic, partition)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to get or create log: %w", err)
+	}
+
+	hw := b.replicationManager.GetHighWatermark(topic, partition)
+	if offset >= hw {
+		return nil, hw, nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = 1024 * 1024
+	}
+
+	// Read whole envelopes so each record's true offset is known (compaction
+	// leaves holes), then return only values of records below the HW.
+	envelopes, _, err := plog.ReadBatch(offset, maxBytes)
+	if err != nil {
+		return nil, hw, err
+	}
+	var messages [][]byte
+	for _, env := range envelopes {
+		recOffset, attrs, _, value, derr := log.DecodeRecordWithAttrs(env)
+		if derr != nil {
+			return messages, hw, fmt.Errorf("corrupt record while consuming %s-%d: %w", topic, partition, derr)
+		}
+		if recOffset >= hw {
+			break
+		}
+		value, derr = decompressValue(value, attrs)
+		if derr != nil {
+			return messages, hw, fmt.Errorf("while consuming %s-%d offset %d: %w", topic, partition, recOffset, derr)
+		}
+		messages = append(messages, value)
+		metrics.RecordConsumedMessage(topic, partition, "", len(value))
+	}
+	return messages, hw, nil
 }
 
 // GetBrokers returns broker metadata for network interface
@@ -670,9 +963,11 @@ func (b *Broker) GetPartitions(topicName string) []network.PartitionMetadata {
 	result := make([]network.PartitionMetadata, len(partitions))
 	for i, partition := range partitions {
 		result[i] = network.PartitionMetadata{
-			ID:       partition.ID,
-			Leader:   partition.Leader,
-			Replicas: partition.Replicas,
+			ID:          partition.ID,
+			Leader:      partition.Leader,
+			Replicas:    partition.Replicas,
+			ISR:         partition.ISR,
+			LeaderEpoch: partition.LeaderEpoch,
 		}
 		if exists {
 			result[i].NumPartitions = topic.NumPartitions
@@ -682,39 +977,116 @@ func (b *Broker) GetPartitions(topicName string) []network.PartitionMetadata {
 	return result
 }
 
-// CreateTopic creates a new topic in the cluster with the specified number of partitions.
+// CreateTopic creates a new topic with the default replication factor.
 func (b *Broker) CreateTopic(topicName string, numPartitions int32) error {
-	// Validate partition count
+	return b.CreateTopicWithReplication(topicName, numPartitions, b.defaultReplicationFactor)
+}
+
+// CreateTopicWithReplication creates a topic, spreading partition replicas
+// and leadership round-robin across live brokers. The creation is routed
+// through Raft so every broker observes the same assignment; if this broker
+// is not the controller, the request is forwarded.
+func (b *Broker) CreateTopicWithReplication(topicName string, numPartitions, replicationFactor int32) error {
+	if topicName == "" {
+		return fmt.Errorf("topic name cannot be empty")
+	}
 	if numPartitions < 1 {
 		numPartitions = 1
 	}
+	if replicationFactor < 1 {
+		replicationFactor = 1
+	}
+	if _, exists := b.metadataStore.GetTopic(topicName); exists {
+		return nil // idempotent
+	}
 
-	// Create topic metadata
+	// Standalone mode (no consensus or no leader yet): apply locally.
+	if b.consensus == nil || string(b.consensus.GetLeader()) == "" {
+		return b.applyTopicLocally(topicName, numPartitions, replicationFactor)
+	}
+
+	if !b.consensus.IsLeader() {
+		controllerAddr := b.controllerGRPCAddr()
+		if controllerAddr == "" {
+			return fmt.Errorf("no controller available to create topic %s", topicName)
+		}
+		return b.replicationManager.brokerClient.CreateTopicOnBroker(controllerAddr, topicName, numPartitions, replicationFactor)
+	}
+
+	topic, partitions := b.placeTopic(topicName, numPartitions, replicationFactor)
+
+	topicCmd, err := metadata.NewCommand("add_topic", topic)
+	if err != nil {
+		return err
+	}
+	if err := b.consensus.Apply(topicCmd.ToBytes()); err != nil {
+		return fmt.Errorf("failed to replicate topic creation: %w", err)
+	}
+	for _, p := range partitions {
+		cmd, err := metadata.NewCommand("add_partition", p)
+		if err != nil {
+			return err
+		}
+		if err := b.consensus.Apply(cmd.ToBytes()); err != nil {
+			return fmt.Errorf("failed to replicate partition creation: %w", err)
+		}
+	}
+	return nil
+}
+
+// placeTopic computes the replica assignment for a new topic over the
+// currently registered brokers, capping the replication factor at the
+// cluster size.
+func (b *Broker) placeTopic(topicName string, numPartitions, replicationFactor int32) (*metadata.Topic, []*metadata.Partition) {
+	brokers := b.metadataStore.GetBrokers()
+	brokerIDs := make([]string, 0, len(brokers))
+	for _, br := range brokers {
+		brokerIDs = append(brokerIDs, br.ID)
+	}
+	sort.Strings(brokerIDs)
+	if len(brokerIDs) == 0 {
+		brokerIDs = []string{b.nodeID}
+	}
+	if int(replicationFactor) > len(brokerIDs) {
+		replicationFactor = int32(len(brokerIDs))
+	}
+
 	topic := &metadata.Topic{
 		Name:              topicName,
 		NumPartitions:     numPartitions,
-		ReplicationFactor: 1, // Default to 1 for now
+		ReplicationFactor: replicationFactor,
 	}
 
-	b.metadataStore.AddTopic(topic)
-
-	// Create all partitions for the topic
+	partitions := make([]*metadata.Partition, 0, numPartitions)
 	for i := int32(0); i < numPartitions; i++ {
-		partition := &metadata.Partition{
-			TopicName: topicName,
-			ID:        i,
-			Leader:    b.nodeID,
-			Replicas:  []string{b.nodeID},
+		replicas := make([]string, 0, replicationFactor)
+		for j := int32(0); j < replicationFactor; j++ {
+			replicas = append(replicas, brokerIDs[(int(i)+int(j))%len(brokerIDs)])
 		}
-		b.metadataStore.AddPartition(partition)
+		partitions = append(partitions, &metadata.Partition{
+			TopicName:   topicName,
+			ID:          i,
+			Leader:      replicas[0],
+			Replicas:    replicas,
+			LeaderEpoch: 0,
+			ISR:         append([]string(nil), replicas...),
+		})
+	}
+	return topic, partitions
+}
 
-		// Create the log for this partition to ensure the directory structure exists
-		_, err := b.getOrCreateLogForPartition(topicName, i)
-		if err != nil {
-			return fmt.Errorf("failed to create log for topic %s partition %d: %w", topicName, i, err)
+func (b *Broker) applyTopicLocally(topicName string, numPartitions, replicationFactor int32) error {
+	topic, partitions := b.placeTopic(topicName, numPartitions, replicationFactor)
+	b.metadataStore.AddTopic(topic)
+	for _, p := range partitions {
+		b.metadataStore.AddPartition(p)
+		if p.Leader == b.nodeID {
+			if _, err := b.getOrCreateLogForPartition(topicName, p.ID); err != nil {
+				return fmt.Errorf("failed to create log for topic %s partition %d: %w", topicName, p.ID, err)
+			}
 		}
 	}
-
+	b.replicationManager.Reconcile()
 	return nil
 }
 
@@ -783,6 +1155,13 @@ func (b *Broker) GetConsumerGroupCoordinator() *ConsumerGroupCoordinator {
 // GetReplicationManager returns the replication manager
 func (b *Broker) GetReplicationManager() *ReplicaManager {
 	return b.replicationManager
+}
+
+// Consensus exposes the broker's Raft consensus (controller identity, peer
+// membership, applied index). Used by multi-node integration tests and
+// operational tooling to observe cluster state.
+func (b *Broker) Consensus() *kraft.Consensus {
+	return b.consensus
 }
 
 // GetLog returns a log for a specific topic and partition
@@ -863,6 +1242,47 @@ func (b *Broker) GetBinaryProtocolHandler() network.BinaryProtocolHandler {
 	return &protocolHandlerWrapper{broker: b}
 }
 
+// GetOffsetManagerForNetwork exposes the offset manager to the network server.
+func (b *Broker) GetOffsetManagerForNetwork() network.OffsetManager {
+	return b.offsetManager
+}
+
+// GetConsumerGroupCoordinatorForNetwork exposes the group coordinator to the
+// network server, adapting the protocol-package return types.
+func (b *Broker) GetConsumerGroupCoordinatorForNetwork() network.ConsumerGroupCoordinator {
+	return &networkCoordinatorAdapter{c: b.consumerGroupCoordinator}
+}
+
+// networkCoordinatorAdapter bridges ConsumerGroupCoordinator (which returns
+// protocol.ConsumerGroupInterface) to the network package's interface.
+type networkCoordinatorAdapter struct {
+	c *ConsumerGroupCoordinator
+}
+
+func (a *networkCoordinatorAdapter) JoinGroup(groupID, memberID, clientID, clientHost string, sessionTimeout int32, subscriptions []string) (network.ConsumerGroupResult, error) {
+	g, err := a.c.JoinGroup(groupID, memberID, clientID, clientHost, sessionTimeout, subscriptions)
+	if err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func (a *networkCoordinatorAdapter) SyncGroup(groupID, memberID string, generation int32) (network.ConsumerGroupResult, error) {
+	g, err := a.c.SyncGroup(groupID, memberID, generation)
+	if err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func (a *networkCoordinatorAdapter) Heartbeat(groupID, memberID string, generation int32) error {
+	return a.c.Heartbeat(groupID, memberID, generation)
+}
+
+func (a *networkCoordinatorAdapter) LeaveGroup(groupID, memberID string) error {
+	return a.c.LeaveGroup(groupID, memberID)
+}
+
 // protocolHandlerWrapper wraps the protocol handler to avoid import cycles
 type protocolHandlerWrapper struct {
 	broker *Broker
@@ -927,20 +1347,16 @@ func (b *Broker) registerHealthCheckers() {
 		b.healthService.RegisterComponent("raft", &health.RaftHealthChecker{
 			NodeID: b.nodeID,
 			GetState: func() string {
-				// This would need to be implemented in the kraft package
-				return "follower"
+				return b.consensus.State()
 			},
 			GetTerm: func() uint64 {
-				// This would need to be implemented in the kraft package
-				return 0
+				return b.consensus.Term()
 			},
 			GetLeader: func() string {
-				// This would need to be implemented in the kraft package
-				return ""
+				return string(b.consensus.GetLeader())
 			},
 			GetPeerCount: func() int {
-				// This would need to be implemented in the kraft package
-				return len(b.metadataStore.GetBrokers()) - 1
+				return b.consensus.PeerCount()
 			},
 		})
 	}
@@ -948,8 +1364,7 @@ func (b *Broker) registerHealthCheckers() {
 	// Register storage health checker
 	b.healthService.RegisterComponent("storage", &health.StorageHealthChecker{
 		GetDiskUsage: func() (used, total uint64) {
-			// Simple disk usage check - would need proper implementation
-			return 0, 1000000000 // 1GB for now
+			return diskUsage(b.logDir)
 		},
 		GetSegmentCount: func() int {
 			count := 0
@@ -964,11 +1379,15 @@ func (b *Broker) registerHealthCheckers() {
 			return 0
 		},
 		GetLatestOffset: func() int64 {
+			b.mu.RLock()
+			defer b.mu.RUnlock()
 			var maxOffset int64
-			for topic := range b.logs {
-				offset := b.metadataStore.GetNextOffset(topic)
-				if offset > maxOffset {
-					maxOffset = offset
+			for _, l := range b.logs {
+				if l == nil {
+					continue
+				}
+				if leo := l.GetLogEndOffset(); leo > maxOffset {
+					maxOffset = leo
 				}
 			}
 			return maxOffset

@@ -3,11 +3,58 @@ package metadata
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
+	"strconv"
 	"sync"
 
 	"github.com/prashanth8983/gofka/pkg/logger"
 	"go.uber.org/zap"
 )
+
+// Recognized per-topic configuration keys.
+const (
+	// ConfigRetentionMs is the maximum time a log segment is retained before
+	// it becomes eligible for deletion (cleanup.policy=delete).
+	ConfigRetentionMs = "retention.ms"
+	// ConfigRetentionBytes is the maximum size of a partition's log before
+	// old segments become eligible for deletion.
+	ConfigRetentionBytes = "retention.bytes"
+	// ConfigSegmentBytes is the maximum size of a single log segment file.
+	ConfigSegmentBytes = "segment.bytes"
+	// ConfigCleanupPolicy selects the log cleanup strategy: "delete" or "compact".
+	ConfigCleanupPolicy = "cleanup.policy"
+	// ConfigMinInsyncReplicas is the minimum number of in-sync replicas
+	// required to acknowledge a produce with acks=all.
+	ConfigMinInsyncReplicas = "min.insync.replicas"
+	// ConfigMaxMessageBytes is the largest record batch size allowed for the topic.
+	ConfigMaxMessageBytes = "max.message.bytes"
+)
+
+// Valid values for ConfigCleanupPolicy.
+const (
+	CleanupPolicyDelete  = "delete"
+	CleanupPolicyCompact = "compact"
+)
+
+// Coordinator/offsets-topic constants.
+const (
+	// OffsetsTopicName is the internal topic used to store consumer group
+	// offsets and group coordination state.
+	OffsetsTopicName = "__gofka_offsets"
+)
+
+// DefaultOffsetsTopicPartitions is the default partition count for the
+// internal offsets topic.
+const DefaultOffsetsTopicPartitions int32 = 8
+
+// numericConfigKeys are the recognized keys whose values must parse as int64.
+var numericConfigKeys = map[string]bool{
+	ConfigRetentionMs:       true,
+	ConfigRetentionBytes:    true,
+	ConfigSegmentBytes:      true,
+	ConfigMinInsyncReplicas: true,
+	ConfigMaxMessageBytes:   true,
+}
 
 // Broker represents the metadata for a Gofka broker.
 type Broker struct {
@@ -17,25 +64,87 @@ type Broker struct {
 
 // Topic represents the metadata for a Gofka topic.
 type Topic struct {
-	Name              string `json:"name"`
-	NumPartitions     int32  `json:"num_partitions"`
-	ReplicationFactor int32  `json:"replication_factor"`
+	Name              string            `json:"name"`
+	NumPartitions     int32             `json:"num_partitions"`
+	ReplicationFactor int32             `json:"replication_factor"`
+	Config            map[string]string `json:"config"`
 }
 
-// Message represents a message to be replicated across the cluster
-type Message struct {
-	Topic     string `json:"topic"`
-	Partition int32  `json:"partition"`
-	Offset    int64  `json:"offset"`
-	Data      []byte `json:"data"`
+// ConfigInt64 returns the topic config value for key parsed as int64, or def
+// if the key is absent or its value does not parse.
+func (t *Topic) ConfigInt64(key string, def int64) int64 {
+	if t == nil || t.Config == nil {
+		return def
+	}
+	raw, ok := t.Config[key]
+	if !ok {
+		return def
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+// ConfigString returns the topic config value for key, or def if absent.
+func (t *Topic) ConfigString(key, def string) string {
+	if t == nil || t.Config == nil {
+		return def
+	}
+	if v, ok := t.Config[key]; ok {
+		return v
+	}
+	return def
+}
+
+// ValidateTopicConfig validates a per-topic configuration map. It rejects
+// unknown keys, non-numeric values for numeric keys, and invalid
+// cleanup.policy values. A nil or empty map is valid.
+func ValidateTopicConfig(cfg map[string]string) error {
+	for key, value := range cfg {
+		switch {
+		case numericConfigKeys[key]:
+			if _, err := strconv.ParseInt(value, 10, 64); err != nil {
+				return fmt.Errorf("invalid value %q for config %q: must be an integer", value, key)
+			}
+		case key == ConfigCleanupPolicy:
+			if value != CleanupPolicyDelete && value != CleanupPolicyCompact {
+				return fmt.Errorf("invalid value %q for config %q: must be %q or %q",
+					value, ConfigCleanupPolicy, CleanupPolicyDelete, CleanupPolicyCompact)
+			}
+		default:
+			return fmt.Errorf("unknown topic config key: %q", key)
+		}
+	}
+	return nil
+}
+
+// CoordinatorPartition returns the partition of the offsets topic that acts
+// as coordinator for the given consumer group: FNV-1a 32-bit hash of groupID
+// modulo numPartitions. Returns 0 if numPartitions <= 0.
+func CoordinatorPartition(groupID string, numPartitions int32) int32 {
+	if numPartitions <= 0 {
+		return 0
+	}
+	h := fnv.New32a()
+	h.Write([]byte(groupID))
+	return int32(h.Sum32() % uint32(numPartitions))
 }
 
 // Partition represents the metadata for a Gofka partition.
+//
+// LeaderEpoch increases monotonically on every leadership change and is used
+// to fence stale (zombie) leaders: replication requests carry the epoch and
+// are rejected if it does not match. ISR is the set of broker IDs considered
+// in sync with the leader, as last reported by the leader to the controller.
 type Partition struct {
-	TopicName string   `json:"topic_name"`
-	ID        int32    `json:"id"`
-	Leader    string   `json:"leader"`
-	Replicas  []string `json:"replicas"`
+	TopicName   string   `json:"topic_name"`
+	ID          int32    `json:"id"`
+	Leader      string   `json:"leader"`
+	Replicas    []string `json:"replicas"`
+	LeaderEpoch int32    `json:"leader_epoch"`
+	ISR         []string `json:"isr"`
 }
 
 // MetadataStore manages the cluster metadata.
@@ -44,7 +153,6 @@ type MetadataStore struct {
 	brokers    map[string]*Broker
 	topics     map[string]*Topic
 	partitions map[string]map[int32]*Partition // topic -> partition ID -> Partition
-	messages   map[string]map[int64]*Message   // topic -> offset -> Message
 }
 
 // NewMetadataStore creates a new MetadataStore instance.
@@ -53,7 +161,6 @@ func NewMetadataStore() *MetadataStore {
 		brokers:    make(map[string]*Broker),
 		topics:     make(map[string]*Topic),
 		partitions: make(map[string]map[int32]*Partition),
-		messages:   make(map[string]map[int64]*Message),
 	}
 }
 
@@ -145,81 +252,61 @@ func (ms *MetadataStore) GetPartitions(topicName string) []*Partition {
 	return nil
 }
 
-// AddMessage adds a message to the metadata store.
-func (ms *MetadataStore) AddMessage(msg *Message) {
+// RemoveBroker removes a broker from the metadata store.
+func (ms *MetadataStore) RemoveBroker(id string) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-
-	// Use partition-aware key for new messages
-	key := fmt.Sprintf("%s-%d", msg.Topic, msg.Partition)
-	if _, ok := ms.messages[key]; !ok {
-		ms.messages[key] = make(map[int64]*Message)
-	}
-	ms.messages[key][msg.Offset] = msg
+	delete(ms.brokers, id)
 }
 
-// GetMessage retrieves a message from the metadata store (defaults to partition 0).
-func (ms *MetadataStore) GetMessage(topic string, offset int64) (*Message, bool) {
-	return ms.GetMessageFromPartition(topic, 0, offset)
+// UpdatePartition replaces a partition's metadata (leader, epoch, ISR).
+func (ms *MetadataStore) UpdatePartition(partition *Partition) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if _, ok := ms.partitions[partition.TopicName]; !ok {
+		ms.partitions[partition.TopicName] = make(map[int32]*Partition)
+	}
+	ms.partitions[partition.TopicName][partition.ID] = partition
 }
 
-// GetMessageFromPartition retrieves a message from a specific partition.
-func (ms *MetadataStore) GetMessageFromPartition(topic string, partition int32, offset int64) (*Message, bool) {
-	ms.mu.RLock()
-	defer ms.mu.RUnlock()
-
-	// Try partition-aware key first
-	key := fmt.Sprintf("%s-%d", topic, partition)
-	if messages, ok := ms.messages[key]; ok {
-		msg, ok := messages[offset]
-		return msg, ok
-	}
-
-	// Fallback to legacy topic-only key for backwards compatibility (partition 0 only)
-	if partition == 0 {
-		if messages, ok := ms.messages[topic]; ok {
-			msg, ok := messages[offset]
-			return msg, ok
-		}
-	}
-
-	return nil, false
+// UpdateTopic replaces the stored topic's Config and ReplicationFactor.
+// It returns an error if the topic does not exist. NumPartitions is not
+// changed (partition count changes go through add_partition).
+func (ms *MetadataStore) UpdateTopic(topic *Topic) error {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.updateTopicLocked(topic)
 }
 
-// GetNextOffset returns the next available offset for a topic (partition 0).
-func (ms *MetadataStore) GetNextOffset(topic string) int64 {
-	return ms.GetNextOffsetForPartition(topic, 0)
+func (ms *MetadataStore) updateTopicLocked(topic *Topic) error {
+	existing, ok := ms.topics[topic.Name]
+	if !ok {
+		return fmt.Errorf("topic %q does not exist", topic.Name)
+	}
+	// Replace the stored pointer rather than mutating in place: callers of
+	// GetTopic hold *Topic pointers and read them without the store lock, so
+	// in-place mutation would race. Old pointers keep seeing a consistent
+	// (stale) snapshot.
+	updated := *existing
+	updated.Config = topic.Config
+	if topic.ReplicationFactor != 0 {
+		updated.ReplicationFactor = topic.ReplicationFactor
+	}
+	ms.topics[topic.Name] = &updated
+	return nil
 }
 
-// GetNextOffsetForPartition returns the next available offset for a specific topic-partition.
-func (ms *MetadataStore) GetNextOffsetForPartition(topic string, partition int32) int64 {
-	ms.mu.RLock()
-	defer ms.mu.RUnlock()
+// RemoveTopic deletes a topic and all of its partitions from the store.
+// Removing a non-existent topic is a no-op.
+func (ms *MetadataStore) RemoveTopic(name string) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	ms.removeTopicLocked(name)
+}
 
-	// Use a composite key for topic-partition
-	key := fmt.Sprintf("%s-%d", topic, partition)
-	if messages, ok := ms.messages[key]; ok {
-		var maxOffset int64 = -1
-		for offset := range messages {
-			if offset > maxOffset {
-				maxOffset = offset
-			}
-		}
-		return maxOffset + 1
-	}
-
-	// Fallback to legacy topic-only key for backwards compatibility
-	if messages, ok := ms.messages[topic]; ok && partition == 0 {
-		var maxOffset int64 = -1
-		for offset := range messages {
-			if offset > maxOffset {
-				maxOffset = offset
-			}
-		}
-		return maxOffset + 1
-	}
-
-	return 0
+func (ms *MetadataStore) removeTopicLocked(name string) {
+	delete(ms.topics, name)
+	delete(ms.partitions, name)
 }
 
 // Command represents a command to be applied to the metadata store.
@@ -279,15 +366,35 @@ func (ms *MetadataStore) ApplyCommand(cmd *Command) error {
 			ms.partitions[partition.TopicName] = make(map[int32]*Partition)
 		}
 		ms.partitions[partition.TopicName][partition.ID] = &partition
-	case "replicate_message":
-		var message Message
-		if err := json.Unmarshal(cmd.Data, &message); err != nil {
-			return fmt.Errorf("failed to unmarshal message data: %w", err)
+	case "update_partition":
+		var partition Partition
+		if err := json.Unmarshal(cmd.Data, &partition); err != nil {
+			return fmt.Errorf("failed to unmarshal partition data: %w", err)
 		}
-		if _, ok := ms.messages[message.Topic]; !ok {
-			ms.messages[message.Topic] = make(map[int64]*Message)
+		if _, ok := ms.partitions[partition.TopicName]; !ok {
+			ms.partitions[partition.TopicName] = make(map[int32]*Partition)
 		}
-		ms.messages[message.Topic][message.Offset] = &message
+		ms.partitions[partition.TopicName][partition.ID] = &partition
+	case "remove_broker":
+		var broker Broker
+		if err := json.Unmarshal(cmd.Data, &broker); err != nil {
+			return fmt.Errorf("failed to unmarshal broker data: %w", err)
+		}
+		delete(ms.brokers, broker.ID)
+	case "update_topic":
+		var topic Topic
+		if err := json.Unmarshal(cmd.Data, &topic); err != nil {
+			return fmt.Errorf("failed to unmarshal topic data: %w", err)
+		}
+		if err := ms.updateTopicLocked(&topic); err != nil {
+			return err
+		}
+	case "remove_topic":
+		var topic Topic
+		if err := json.Unmarshal(cmd.Data, &topic); err != nil {
+			return fmt.Errorf("failed to unmarshal topic data: %w", err)
+		}
+		ms.removeTopicLocked(topic.Name)
 	default:
 		return fmt.Errorf("unknown command type: %s", cmd.Type)
 	}
@@ -303,12 +410,10 @@ func (ms *MetadataStore) Snapshot() ([]byte, error) {
 		Brokers    map[string]*Broker
 		Topics     map[string]*Topic
 		Partitions map[string]map[int32]*Partition
-		Messages   map[string]map[int64]*Message
 	}{
 		Brokers:    ms.brokers,
 		Topics:     ms.topics,
 		Partitions: ms.partitions,
-		Messages:   ms.messages,
 	}
 
 	return json.Marshal(data)
@@ -323,7 +428,6 @@ func (ms *MetadataStore) Restore(data []byte) error {
 		Brokers    map[string]*Broker
 		Topics     map[string]*Topic
 		Partitions map[string]map[int32]*Partition
-		Messages   map[string]map[int64]*Message
 	}
 
 	if err := json.Unmarshal(data, &restoredData); err != nil {
@@ -333,11 +437,6 @@ func (ms *MetadataStore) Restore(data []byte) error {
 	ms.brokers = restoredData.Brokers
 	ms.topics = restoredData.Topics
 	ms.partitions = restoredData.Partitions
-	if restoredData.Messages != nil {
-		ms.messages = restoredData.Messages
-	} else {
-		ms.messages = make(map[string]map[int64]*Message)
-	}
 
 	return nil
 }

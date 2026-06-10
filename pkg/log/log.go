@@ -8,28 +8,128 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
+
+// Cleanup policies for LogConfig.CleanupPolicy. Mirrors Kafka: a log is
+// either compacted OR size/age-deleted, never both.
+const (
+	CleanupPolicyDelete  = "delete"
+	CleanupPolicyCompact = "compact"
+)
+
+// LogConfig controls segment rolling, retention, and the durability (flush)
+// policy of a partition log.
+type LogConfig struct {
+	// SegmentMaxBytes rolls the active segment once it reaches this size.
+	SegmentMaxBytes int64
+	// SegmentMaxAge rolls the active segment once it is older than this,
+	// so retention can eventually delete it even on low-traffic partitions.
+	// Zero disables time-based rolling.
+	SegmentMaxAge time.Duration
+	// RetentionBytes caps the total size of the log; oldest segments are
+	// deleted first. Zero means unlimited.
+	RetentionBytes int64
+	// RetentionAge deletes segments whose newest data is older than this.
+	// Zero means unlimited.
+	RetentionAge time.Duration
+	// FlushEveryMessages fsyncs the active segment after this many appends.
+	// Zero relies on FlushInterval alone (Kafka-style page-cache durability,
+	// where replication is the primary guarantee).
+	FlushEveryMessages int64
+	// FlushInterval is the background fsync cadence for the active segment.
+	FlushInterval time.Duration
+	// IndexIntervalBytes is the sparse-index granularity passed to segments.
+	IndexIntervalBytes int64
+	// CleanupPolicy selects how old data is reclaimed: "delete" (default)
+	// removes whole segments via RetentionBytes/RetentionAge; "compact"
+	// keeps only the latest record per key (size/age deletion is disabled).
+	CleanupPolicy string
+}
+
+// DefaultLogConfig returns the production defaults.
+func DefaultLogConfig() *LogConfig {
+	return &LogConfig{
+		SegmentMaxBytes:    64 * 1024 * 1024,
+		SegmentMaxAge:      7 * 24 * time.Hour,
+		RetentionBytes:     0,
+		RetentionAge:       7 * 24 * time.Hour,
+		FlushEveryMessages: 0,
+		FlushInterval:      100 * time.Millisecond,
+		IndexIntervalBytes: DefaultIndexIntervalBytes,
+		CleanupPolicy:      CleanupPolicyDelete,
+	}
+}
 
 // Log manages the segments of a topic partition.
 type Log struct {
 	mu            sync.RWMutex
 	dir           string
+	config        *LogConfig
 	segments      []*Segment
 	activeSegment *Segment
+
+	appendsSinceFlush int64
+
+	// epochs is the leader-epoch -> start-offset checkpoint (KIP-101 style).
+	epochs *epochCheckpoint
+
+	done   chan struct{}
+	closed bool
+	wg     sync.WaitGroup
 }
 
-// NewLog creates a new Log instance.
+// NewLog creates a Log with default configuration.
 func NewLog(dir string) (*Log, error) {
-	// Ensure the directory exists
+	return NewLogWithConfig(dir, DefaultLogConfig())
+}
+
+// NewLogWithConfig creates a new Log instance, recovering existing segments
+// from dir and starting the background flush/retention loop.
+func NewLogWithConfig(dir string, config *LogConfig) (*Log, error) {
+	if config == nil {
+		config = DefaultLogConfig()
+	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create log directory: %w", err)
 	}
 
 	l := &Log{
-		dir: dir,
+		dir:    dir,
+		config: config,
+		done:   make(chan struct{}),
 	}
 
-	return l, l.loadSegments()
+	// Finish or discard the leftovers of an interrupted compaction before
+	// loading segments: a *.log.cleaned whose original .log still exists is
+	// an orphan and is deleted; one whose original is gone is a completed
+	// rewrite whose swap was interrupted, and is renamed into place.
+	if err := cleanupCleanedFiles(dir); err != nil {
+		return nil, err
+	}
+
+	if err := l.loadSegments(); err != nil {
+		return nil, err
+	}
+
+	epochs, err := openEpochCheckpoint(filepath.Join(dir, epochCheckpointFilename))
+	if err != nil {
+		return nil, fmt.Errorf("failed to load leader epoch checkpoint: %w", err)
+	}
+	l.epochs = epochs
+
+	l.wg.Add(1)
+	go l.maintenanceLoop()
+
+	return l, nil
+}
+
+func (l *Log) segmentConfig(baseOffset int64) *SegmentConfig {
+	return &SegmentConfig{
+		BaseOffset:         baseOffset,
+		MaxSize:            l.config.SegmentMaxBytes,
+		IndexIntervalBytes: l.config.IndexIntervalBytes,
+	}
 }
 
 func (l *Log) loadSegments() error {
@@ -53,25 +153,39 @@ func (l *Log) loadSegments() error {
 			return fmt.Errorf("failed to parse base offset from segment file name: %w", err)
 		}
 
-		segment, err := NewSegment(path, &SegmentConfig{
-			BaseOffset: baseOffset,
-			MaxSize:    1024 * 1024 * 10, // 10MB
-		})
+		segment, err := NewSegment(path, l.segmentConfig(baseOffset))
 		if err != nil {
-			return fmt.Errorf("failed to create segment: %w", err)
+			return fmt.Errorf("failed to open segment: %w", err)
 		}
 
 		l.segments = append(l.segments, segment)
 	}
 
+	// Drop segments fully covered by their predecessor. A crash mid-swap
+	// during compaction can leave a merged (cleaned) segment in place while
+	// some of the originals it absorbed still exist; the cleaned segment is
+	// authoritative.
+	pruned := l.segments[:0]
+	var covered []*Segment
+	for _, seg := range l.segments {
+		if len(pruned) > 0 {
+			prev := pruned[len(pruned)-1]
+			if seg.BaseOffset() < prev.NextOffset() && seg.NextOffset() <= prev.NextOffset() {
+				covered = append(covered, seg)
+				continue
+			}
+		}
+		pruned = append(pruned, seg)
+	}
+	l.segments = pruned
+	for _, seg := range covered {
+		_ = seg.Delete()
+	}
+
 	if len(l.segments) > 0 {
 		l.activeSegment = l.segments[len(l.segments)-1]
 	} else {
-		// Create a new segment if none exist
-		segment, err := NewSegment(filepath.Join(l.dir, "00000000000000000000.log"), &SegmentConfig{
-			BaseOffset: 0,
-			MaxSize:    1024 * 1024 * 10, // 10MB
-		})
+		segment, err := NewSegment(filepath.Join(l.dir, "00000000000000000000.log"), l.segmentConfig(0))
 		if err != nil {
 			return fmt.Errorf("failed to create initial segment: %w", err)
 		}
@@ -82,54 +196,281 @@ func (l *Log) loadSegments() error {
 	return nil
 }
 
-// Append appends a message to the log.
-func (l *Log) Append(message []byte) (int64, error) {
+// maintenanceLoop periodically flushes the active segment and applies the
+// retention policy until Close is called.
+func (l *Log) maintenanceLoop() {
+	defer l.wg.Done()
+
+	flushInterval := l.config.FlushInterval
+	if flushInterval <= 0 {
+		flushInterval = 100 * time.Millisecond
+	}
+	flushTicker := time.NewTicker(flushInterval)
+	retentionTicker := time.NewTicker(time.Minute)
+	defer flushTicker.Stop()
+	defer retentionTicker.Stop()
+
+	for {
+		select {
+		case <-l.done:
+			return
+		case <-flushTicker.C:
+			l.flushIfDirty()
+		case <-retentionTicker.C:
+			if l.config.CleanupPolicy == CleanupPolicyCompact {
+				_ = l.Compact()
+			} else {
+				l.ApplyRetention()
+			}
+		}
+	}
+}
+
+func (l *Log) flushIfDirty() {
+	l.mu.Lock()
+	dirty := l.appendsSinceFlush > 0
+	seg := l.activeSegment
+	l.appendsSinceFlush = 0
+	l.mu.Unlock()
+
+	if dirty && seg != nil {
+		_ = seg.Sync()
+	}
+}
+
+// Close stops background maintenance and flushes and closes all segments.
+func (l *Log) Close() error {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	l.closed = true
+	close(l.done)
+	l.mu.Unlock()
+
+	l.wg.Wait()
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.activeSegment.IsFull() {
-		newBaseOffset := l.activeSegment.NextOffset()
-		path := filepath.Join(l.dir, fmt.Sprintf("%020d.log", newBaseOffset))
-		segment, err := NewSegment(path, &SegmentConfig{
-			BaseOffset: newBaseOffset,
-			MaxSize:    1024 * 1024 * 10, // 10MB
-		})
-		if err != nil {
-			return 0, fmt.Errorf("failed to create new segment: %w", err)
+	var firstErr error
+	for _, s := range l.segments {
+		if err := s.Close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
-		l.segments = append(l.segments, segment)
-		l.activeSegment = segment
 	}
-
-	return l.activeSegment.Append(message)
+	return firstErr
 }
 
-// Read reads a message from the log at a given offset.
+// Sync flushes the active segment to stable storage.
+func (l *Log) Sync() error {
+	l.mu.RLock()
+	seg := l.activeSegment
+	l.mu.RUnlock()
+
+	if seg == nil {
+		return nil
+	}
+	return seg.Sync()
+}
+
+// Append appends a message with a nil key to the log, rolling the active
+// segment if it is full or too old, and applying the configured flush policy.
+func (l *Log) Append(message []byte) (int64, error) {
+	return l.AppendKeyed(nil, message)
+}
+
+// AppendKeyed appends a keyed record to the log and returns its assigned
+// offset. A nil key produces a record that is never compacted; an empty
+// value on a keyed record is a tombstone that deletes the key on compaction.
+func (l *Log) AppendKeyed(key, value []byte) (int64, error) {
+	return l.AppendKeyedWithAttrs(key, value, 0)
+}
+
+// AppendKeyedWithAttrs appends a keyed record with an explicit attrs byte
+// (bits 0-2 carry the value's compression codec) and returns its assigned
+// offset.
+func (l *Log) AppendKeyedWithAttrs(key, value []byte, attrs byte) (int64, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.closed {
+		return 0, fmt.Errorf("log is closed")
+	}
+
+	if l.shouldRollLocked() {
+		if err := l.rollLocked(); err != nil {
+			return 0, err
+		}
+	}
+
+	offset, err := l.activeSegment.AppendKeyedWithAttrs(key, value, attrs)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := l.applyFlushPolicyLocked(); err != nil {
+		return 0, err
+	}
+
+	return offset, nil
+}
+
+// AppendEnvelope appends a pre-encoded record envelope verbatim. Used by
+// replication followers copying records from the leader: the envelope's
+// magic byte is validated and its embedded offset must equal the current log
+// end offset (an offset ahead of or behind the LEO is an error). nextOffset
+// advances to the embedded offset + 1.
+func (l *Log) AppendEnvelope(envelope []byte) (int64, error) {
+	embOffset, _, _, err := DecodeRecord(envelope)
+	if err != nil {
+		return 0, err
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.closed {
+		return 0, fmt.Errorf("log is closed")
+	}
+
+	leo := l.activeSegment.NextOffset()
+	if embOffset > leo {
+		return 0, fmt.Errorf("envelope offset %d is ahead of log end offset %d", embOffset, leo)
+	}
+	if embOffset < leo {
+		return 0, fmt.Errorf("envelope offset %d is behind log end offset %d", embOffset, leo)
+	}
+
+	if l.shouldRollLocked() {
+		if err := l.rollLocked(); err != nil {
+			return 0, err
+		}
+	}
+
+	offset, err := l.activeSegment.AppendEnvelope(envelope)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := l.applyFlushPolicyLocked(); err != nil {
+		return 0, err
+	}
+
+	return offset, nil
+}
+
+// applyFlushPolicyLocked counts an append against FlushEveryMessages and
+// fsyncs the active segment when the threshold is crossed. Caller must hold
+// l.mu.
+func (l *Log) applyFlushPolicyLocked() error {
+	l.appendsSinceFlush++
+	if l.config.FlushEveryMessages > 0 && l.appendsSinceFlush >= l.config.FlushEveryMessages {
+		l.appendsSinceFlush = 0
+		if err := l.activeSegment.Sync(); err != nil {
+			return fmt.Errorf("failed to flush segment: %w", err)
+		}
+	}
+	return nil
+}
+
+func (l *Log) shouldRollLocked() bool {
+	if l.activeSegment.IsFull() {
+		return true
+	}
+	if l.config.SegmentMaxAge > 0 && l.activeSegment.Size() > 0 &&
+		time.Since(l.activeSegment.CreatedAt()) > l.config.SegmentMaxAge {
+		return true
+	}
+	return false
+}
+
+func (l *Log) rollLocked() error {
+	// Make the outgoing segment durable before opening its successor.
+	if err := l.activeSegment.Sync(); err != nil {
+		return fmt.Errorf("failed to sync segment before roll: %w", err)
+	}
+
+	newBaseOffset := l.activeSegment.NextOffset()
+	path := filepath.Join(l.dir, fmt.Sprintf("%020d.log", newBaseOffset))
+	segment, err := NewSegment(path, l.segmentConfig(newBaseOffset))
+	if err != nil {
+		return fmt.Errorf("failed to create new segment: %w", err)
+	}
+	l.segments = append(l.segments, segment)
+	l.activeSegment = segment
+	return nil
+}
+
+// Read reads the VALUE of the record at a given offset. Returns
+// ErrOffsetCompacted if the record at that offset was removed by compaction;
+// callers can skip forward (e.g. via ReadValues) in that case.
 func (l *Log) Read(offset int64) ([]byte, error) {
+	_, value, err := l.ReadRecord(offset)
+	return value, err
+}
+
+// ReadRecord reads the key and value of the record at a given offset.
+// Returns ErrOffsetCompacted if the record was removed by compaction.
+func (l *Log) ReadRecord(offset int64) (key, value []byte, err error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
-	// Find the segment that contains the offset
 	for i := len(l.segments) - 1; i >= 0; i-- {
 		segment := l.segments[i]
 		if offset >= segment.BaseOffset() {
-			return segment.Read(offset)
+			if offset >= segment.NextOffset() && i+1 < len(l.segments) {
+				// The offset falls in the gap between this segment's last
+				// surviving record and the next segment's base: a tail hole
+				// left by compaction.
+				return nil, nil, ErrOffsetCompacted
+			}
+			return segment.ReadRecord(offset)
 		}
 	}
 
-	return nil, fmt.Errorf("offset %d not found in any segment", offset)
+	return nil, nil, fmt.Errorf("offset %d not found in any segment", offset)
 }
 
-// ReadBatch reads a batch of messages starting from the given offset
+// ReadBatch reads a batch of records starting from the given offset, up to
+// maxBytes of payload (at least one record is always returned when data is
+// available). It returns whole record ENVELOPES — suitable for verbatim
+// replication between brokers via AppendEnvelope — plus the next offset to
+// read. Offsets compacted away are skipped.
 func (l *Log) ReadBatch(startOffset int64, maxBytes int64) ([][]byte, int64, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+	return l.readEnvelopesLocked(startOffset, maxBytes)
+}
 
-	var messages [][]byte
-	var totalBytes int64
-	currentOffset := startOffset
+// ReadValues reads a batch of record VALUES starting from the given offset,
+// for consumers. Offset holes left by compaction are skipped. Returns the
+// values and the next offset to read.
+func (l *Log) ReadValues(startOffset int64, maxBytes int64) ([][]byte, int64, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 
-	// Find the segment that contains the start offset
+	envelopes, nextOffset, err := l.readEnvelopesLocked(startOffset, maxBytes)
+	if err != nil {
+		return nil, nextOffset, err
+	}
+
+	values := make([][]byte, 0, len(envelopes))
+	for _, env := range envelopes {
+		_, _, value, err := DecodeRecord(env)
+		if err != nil {
+			return values, nextOffset, err
+		}
+		values = append(values, value)
+	}
+	return values, nextOffset, nil
+}
+
+// readEnvelopesLocked walks segments from the one containing startOffset,
+// collecting record envelopes until maxBytes of envelope payload is reached.
+// Caller must hold l.mu (read or write).
+func (l *Log) readEnvelopesLocked(startOffset int64, maxBytes int64) ([][]byte, int64, error) {
 	startIdx := -1
 	for i := len(l.segments) - 1; i >= 0; i-- {
 		if startOffset >= l.segments[i].BaseOffset() {
@@ -142,34 +483,171 @@ func (l *Log) ReadBatch(startOffset int64, maxBytes int64) ([][]byte, int64, err
 		return nil, startOffset, fmt.Errorf("offset %d not found in any segment", startOffset)
 	}
 
-	// Read from segments
-	for i := startIdx; i < len(l.segments) && totalBytes < maxBytes; i++ {
+	var envelopes [][]byte
+	var totalBytes int64
+	currentOffset := startOffset
+
+	for i := startIdx; i < len(l.segments); i++ {
+		if len(envelopes) > 0 && totalBytes >= maxBytes {
+			break
+		}
 		segment := l.segments[i]
 
-		// Read messages from this segment
-		for offset := currentOffset; totalBytes < maxBytes; offset++ {
-			msg, err := segment.Read(offset)
-			if err != nil {
-				// Reached end of this segment, move to next
-				break
-			}
-
-			msgSize := int64(len(msg))
-			if totalBytes+msgSize > maxBytes && len(messages) > 0 {
-				// Would exceed max bytes, stop here
-				return messages, currentOffset, nil
-			}
-
-			messages = append(messages, msg)
-			totalBytes += msgSize
-			currentOffset = offset + 1
+		segEnvelopes, next, err := segment.ReadEnvelopes(currentOffset, maxBytes-totalBytes)
+		if err != nil {
+			// Return what we have; the next fetch retries from currentOffset.
+			return envelopes, currentOffset, nil
+		}
+		for _, env := range segEnvelopes {
+			envelopes = append(envelopes, env)
+			totalBytes += int64(len(env))
+		}
+		if next > currentOffset {
+			currentOffset = next
+		}
+		if currentOffset < segment.NextOffset() {
+			// Stopped mid-segment because maxBytes was reached.
+			break
+		}
+		if segment.NextOffset() > currentOffset {
+			currentOffset = segment.NextOffset()
 		}
 	}
 
-	return messages, currentOffset, nil
+	return envelopes, currentOffset, nil
 }
 
-// GetLogEndOffset returns the log end offset (LEO)
+// TruncateTo discards all records at and above the given offset. Segments
+// entirely above the offset are deleted; the segment containing it is
+// truncated in place. Used by followers reconciling with a new leader.
+func (l *Log) TruncateTo(offset int64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// Drop whole segments whose base offset is at or above the target.
+	keep := l.segments[:0]
+	var toDelete []*Segment
+	for _, s := range l.segments {
+		if s.BaseOffset() >= offset && s.BaseOffset() > l.segments[0].BaseOffset() {
+			toDelete = append(toDelete, s)
+		} else {
+			keep = append(keep, s)
+		}
+	}
+	l.segments = keep
+
+	for _, s := range toDelete {
+		if err := s.Delete(); err != nil {
+			return err
+		}
+	}
+
+	if len(l.segments) == 0 {
+		segment, err := NewSegment(filepath.Join(l.dir, "00000000000000000000.log"), l.segmentConfig(0))
+		if err != nil {
+			return err
+		}
+		l.segments = append(l.segments, segment)
+		l.activeSegment = segment
+		if l.epochs != nil {
+			_ = l.epochs.TruncateFrom(offset)
+		}
+		return nil
+	}
+
+	last := l.segments[len(l.segments)-1]
+	l.activeSegment = last
+	if last.NextOffset() > offset {
+		if err := last.TruncateTo(offset); err != nil {
+			return err
+		}
+	}
+
+	// Drop leader-epoch history that starts at or beyond the truncation point.
+	if l.epochs != nil {
+		_ = l.epochs.TruncateFrom(offset)
+	}
+	return nil
+}
+
+// ApplyRetention deletes old segments according to RetentionAge and
+// RetentionBytes. The active segment is never deleted.
+func (l *Log) ApplyRetention() {
+	// Compacted logs are never size/age-deleted (compact OR delete, like Kafka).
+	if l.config.CleanupPolicy == CleanupPolicyCompact {
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(l.segments) <= 1 {
+		return
+	}
+
+	var toDelete []*Segment
+	candidates := l.segments[:len(l.segments)-1] // never the active segment
+
+	// Age-based: a closed segment's CreatedAt bounds the age of its newest
+	// record only loosely, but deleting whole expired segments is the same
+	// granularity Kafka uses.
+	if l.config.RetentionAge > 0 {
+		for _, s := range candidates {
+			if time.Since(s.CreatedAt()) > l.config.RetentionAge {
+				toDelete = append(toDelete, s)
+			} else {
+				break // segments are ordered oldest-first
+			}
+		}
+	}
+
+	// Size-based: drop oldest segments until under the cap.
+	if l.config.RetentionBytes > 0 {
+		var total int64
+		for _, s := range l.segments {
+			total += s.Size()
+		}
+		deleted := map[*Segment]bool{}
+		for _, s := range toDelete {
+			deleted[s] = true
+			total -= s.Size()
+		}
+		for _, s := range candidates {
+			if total <= l.config.RetentionBytes {
+				break
+			}
+			if deleted[s] {
+				continue
+			}
+			toDelete = append(toDelete, s)
+			deleted[s] = true
+			total -= s.Size()
+		}
+	}
+
+	if len(toDelete) == 0 {
+		return
+	}
+
+	drop := map[*Segment]bool{}
+	for _, s := range toDelete {
+		drop[s] = true
+	}
+	keep := l.segments[:0]
+	for _, s := range l.segments {
+		if !drop[s] {
+			keep = append(keep, s)
+		}
+	}
+	l.segments = keep
+
+	for _, s := range toDelete {
+		_ = s.Delete()
+	}
+}
+
+// GetLogEndOffset returns the log end offset (LEO): the offset that will be
+// assigned to the next record.
 func (l *Log) GetLogEndOffset() int64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -181,7 +659,7 @@ func (l *Log) GetLogEndOffset() int64 {
 	return l.activeSegment.NextOffset()
 }
 
-// GetBaseOffset returns the earliest offset in the log
+// GetBaseOffset returns the earliest offset still present in the log.
 func (l *Log) GetBaseOffset() int64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
@@ -191,4 +669,16 @@ func (l *Log) GetBaseOffset() int64 {
 	}
 
 	return l.segments[0].BaseOffset()
+}
+
+// Size returns the total byte size of all segments.
+func (l *Log) Size() int64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	var total int64
+	for _, s := range l.segments {
+		total += s.Size()
+	}
+	return total
 }

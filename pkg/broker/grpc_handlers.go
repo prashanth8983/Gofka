@@ -3,13 +3,13 @@ package broker
 import (
 	"context"
 	"fmt"
-	"time"
 
 	"github.com/hashicorp/raft"
 	"go.uber.org/zap"
 
 	gofkav1 "github.com/prashanth8983/gofka/api/v1"
 	"github.com/prashanth8983/gofka/pkg/logger"
+	"github.com/prashanth8983/gofka/pkg/metadata"
 )
 
 // grpcBrokerWrapper wraps the broker to implement gRPC service interface
@@ -18,106 +18,47 @@ type grpcBrokerWrapper struct {
 	broker *Broker
 }
 
-// ReplicaFetch handles replica fetch requests from followers
+// ReplicaFetch handles replica fetch requests from followers. All the
+// correctness logic (epoch fencing, progress tracking, HW advancement) lives
+// in the ReplicaManager.
 func (w *grpcBrokerWrapper) ReplicaFetch(ctx context.Context, req *gofkav1.ReplicaFetchRequest) (*gofkav1.ReplicaFetchResponse, error) {
-	// Get the log for the topic/partition
-	log := w.broker.GetLog(req.Topic, req.Partition)
-	if log == nil {
-		return &gofkav1.ReplicaFetchResponse{
-			Topic:     req.Topic,
-			Partition: req.Partition,
-			Error:     fmt.Sprintf("log not found for %s-%d", req.Topic, req.Partition),
+	return w.broker.replicationManager.HandleReplicaFetch(req), nil
+}
+
+// ReplicaHeartbeat reports the partition's true high-watermark. Replication
+// progress is tracked through ReplicaFetch; this exists for liveness checks.
+func (w *grpcBrokerWrapper) ReplicaHeartbeat(ctx context.Context, req *gofkav1.ReplicaHeartbeatRequest) (*gofkav1.ReplicaHeartbeatResponse, error) {
+	if !w.broker.replicationManager.IsLeader(req.Topic, req.Partition) {
+		return &gofkav1.ReplicaHeartbeatResponse{
+			Success: false,
+			Error:   fmt.Sprintf("not leader for %s-%d", req.Topic, req.Partition),
 		}, nil
 	}
-
-	// Get high watermark and LEO
-	leo := log.GetLogEndOffset()
-	hwMark := leo // For simplicity, HW == LEO for now
-
-	// If fetch offset is at LEO, return empty (caught up)
-	if req.FetchOffset >= leo {
-		return &gofkav1.ReplicaFetchResponse{
-			Topic:          req.Topic,
-			Partition:      req.Partition,
-			HighWatermark:  hwMark,
-			LogEndOffset:   leo,
-			Records:        []*gofkav1.LogRecord{},
-		}, nil
-	}
-
-	// Read batch of records
-	messages, _, err := log.ReadBatch(req.FetchOffset, req.MaxBytes)
-	if err != nil {
-		return &gofkav1.ReplicaFetchResponse{
-			Topic:     req.Topic,
-			Partition: req.Partition,
-			Error:     fmt.Sprintf("failed to read batch: %v", err),
-		}, nil
-	}
-
-	// Convert to log records
-	records := make([]*gofkav1.LogRecord, len(messages))
-	for i, msg := range messages {
-		records[i] = &gofkav1.LogRecord{
-			Offset:    req.FetchOffset + int64(i),
-			Value:     msg,
-			Timestamp: time.Now().UnixNano(),
-		}
-	}
-
-	return &gofkav1.ReplicaFetchResponse{
-		Topic:          req.Topic,
-		Partition:      req.Partition,
-		HighWatermark:  hwMark,
-		LogEndOffset:   leo,
-		Records:        records,
+	return &gofkav1.ReplicaHeartbeatResponse{
+		Success:       true,
+		HighWatermark: w.broker.replicationManager.GetHighWatermark(req.Topic, req.Partition),
+		LeaderId:      w.broker.nodeID,
 	}, nil
 }
 
-// ReplicaHeartbeat handles replica heartbeat requests from followers
-func (w *grpcBrokerWrapper) ReplicaHeartbeat(ctx context.Context, req *gofkav1.ReplicaHeartbeatRequest) (*gofkav1.ReplicaHeartbeatResponse, error) {
-	// Get the log for the topic/partition
-	log := w.broker.GetLog(req.Topic, req.Partition)
-	if log == nil {
-		return &gofkav1.ReplicaHeartbeatResponse{
-			Success: false,
-			Error:   fmt.Sprintf("log not found for %s-%d", req.Topic, req.Partition),
+// BrokerHeartbeat handles broker liveness/ISR reports. Only the controller
+// (Raft leader) accepts them; other brokers redirect.
+func (w *grpcBrokerWrapper) BrokerHeartbeat(ctx context.Context, req *gofkav1.BrokerHeartbeatRequest) (*gofkav1.BrokerHeartbeatResponse, error) {
+	if w.broker.consensus == nil || !w.broker.consensus.IsLeader() {
+		leaderAddr := ""
+		if w.broker.consensus != nil {
+			leaderAddr = string(w.broker.consensus.GetLeader())
+		}
+		return &gofkav1.BrokerHeartbeatResponse{
+			Success:       false,
+			Error:         "not the controller",
+			IsLeader:      false,
+			LeaderAddress: leaderAddr,
 		}, nil
 	}
 
-	// Get high watermark
-	leo := log.GetLogEndOffset()
-	hwMark := leo // For simplicity, HW == LEO for now
-
-	// Update replica state in replication manager
-	rm := w.broker.GetReplicationManager()
-	key := fmt.Sprintf("%s-%d", req.Topic, req.Partition)
-
-	rm.mu.RLock()
-	leaderState, exists := rm.leaderState[key]
-	rm.mu.RUnlock()
-
-	if exists {
-		// Update follower's last caught up time
-		leaderState.mu.Lock()
-		for _, replica := range leaderState.replicas {
-			if replica.BrokerID == req.ReplicaId {
-				replica.LastCaughtUp = time.Now()
-				// Check if follower is caught up
-				if req.CurrentOffset >= hwMark-10 { // Within 10 messages
-					replica.IsInSync = true
-				}
-				break
-			}
-		}
-		leaderState.mu.Unlock()
-	}
-
-	return &gofkav1.ReplicaHeartbeatResponse{
-		Success:       true,
-		HighWatermark: hwMark,
-		LeaderId:      w.broker.nodeID,
-	}, nil
+	w.broker.handleBrokerHeartbeat(req)
+	return &gofkav1.BrokerHeartbeatResponse{Success: true, IsLeader: true}, nil
 }
 
 // JoinCluster handles cluster join requests from new nodes
@@ -185,8 +126,7 @@ func (w *grpcBrokerWrapper) GetMetadata(ctx context.Context, req *gofkav1.Metada
 
 // CreateTopic implements the gRPC CreateTopic method (renamed from CreateTopicGRPC)
 func (w *grpcBrokerWrapper) CreateTopic(ctx context.Context, req *gofkav1.CreateTopicRequest) (*gofkav1.CreateTopicResponse, error) {
-	// Delegate to existing CreateTopic method
-	err := w.broker.CreateTopic(req.TopicName, req.NumPartitions)
+	err := w.broker.CreateTopicWithReplication(req.TopicName, req.NumPartitions, req.ReplicationFactor)
 	if err != nil {
 		return &gofkav1.CreateTopicResponse{
 			Success: false,
@@ -199,38 +139,134 @@ func (w *grpcBrokerWrapper) CreateTopic(ctx context.Context, req *gofkav1.Create
 	}, nil
 }
 
-// OffsetCommit implements the gRPC OffsetCommit method
+// notController reports whether this broker must refuse a forwarded admin
+// request: it is not the Raft leader while a leader exists elsewhere. The
+// gRPC handlers are the receiving end of admin forwarding, so they must
+// never re-forward — returning an error here breaks any potential loop.
+func (w *grpcBrokerWrapper) notController() bool {
+	return w.broker.consensus != nil &&
+		!w.broker.consensus.IsLeader() &&
+		string(w.broker.consensus.GetLeader()) != ""
+}
+
+// DeleteTopic handles a (possibly forwarded) topic deletion on the
+// controller. After the Raft apply, local logs for the topic are swept.
+func (w *grpcBrokerWrapper) DeleteTopic(ctx context.Context, req *gofkav1.DeleteTopicRequest) (*gofkav1.DeleteTopicResponse, error) {
+	if w.notController() {
+		return &gofkav1.DeleteTopicResponse{Success: false, Error: "not the controller"}, nil
+	}
+	if err := w.broker.DeleteTopic(req.TopicName); err != nil {
+		return &gofkav1.DeleteTopicResponse{Success: false, Error: err.Error()}, nil
+	}
+	w.broker.cleanupDeletedTopics()
+	return &gofkav1.DeleteTopicResponse{Success: true}, nil
+}
+
+// ReassignPartition handles a (possibly forwarded) partition reassignment on
+// the controller.
+func (w *grpcBrokerWrapper) ReassignPartition(ctx context.Context, req *gofkav1.ReassignPartitionRequest) (*gofkav1.ReassignPartitionResponse, error) {
+	if w.notController() {
+		return &gofkav1.ReassignPartitionResponse{Success: false, Error: "not the controller"}, nil
+	}
+	if err := w.broker.ReassignPartition(req.Topic, req.Partition, req.Replicas); err != nil {
+		return &gofkav1.ReassignPartitionResponse{Success: false, Error: err.Error()}, nil
+	}
+	return &gofkav1.ReassignPartitionResponse{Success: true}, nil
+}
+
+// requireCoordinator checks that this broker may serve a group-scoped request
+// locally. These gRPC handlers are the receiving end of coordinator proxying,
+// so they must NEVER re-proxy: if this broker is not the coordinator either
+// (e.g. leadership moved while the request was in flight), a clear error is
+// returned and the original broker retries against fresh metadata.
+func (w *grpcBrokerWrapper) requireCoordinator(groupID string) error {
+	if _, ok := w.broker.metadataStore.GetTopic(metadata.OffsetsTopicName); !ok {
+		return nil // routing disabled — legacy/standalone mode
+	}
+	if w.broker.isCoordinatorFor(groupID) {
+		return nil
+	}
+	id, _, err := w.broker.FindCoordinator(groupID)
+	if err != nil {
+		return fmt.Errorf("not coordinator for group %s: %v", groupID, err)
+	}
+	return fmt.Errorf("not coordinator for group %s (coordinator is %s)", groupID, id)
+}
+
+// OffsetCommit handles a proxied offset commit on the group's coordinator.
 func (w *grpcBrokerWrapper) OffsetCommit(ctx context.Context, req *gofkav1.OffsetCommitRequest) (*gofkav1.OffsetCommitResponse, error) {
-	// Not implemented via gRPC - use binary protocol
-	return &gofkav1.OffsetCommitResponse{}, fmt.Errorf("use binary protocol for offset commit requests")
+	if err := w.requireCoordinator(req.GroupId); err != nil {
+		return &gofkav1.OffsetCommitResponse{Success: false, Error: err.Error()}, nil
+	}
+	if err := w.broker.offsetManager.commitOffsetLocal(req.GroupId, req.Topic, req.Partition, req.Offset, req.Metadata); err != nil {
+		return &gofkav1.OffsetCommitResponse{Success: false, Error: err.Error()}, nil
+	}
+	return &gofkav1.OffsetCommitResponse{Success: true}, nil
 }
 
-// OffsetFetch implements the gRPC OffsetFetch method
+// OffsetFetch handles a proxied offset fetch on the group's coordinator.
 func (w *grpcBrokerWrapper) OffsetFetch(ctx context.Context, req *gofkav1.OffsetFetchRequest) (*gofkav1.OffsetFetchResponse, error) {
-	// Not implemented via gRPC - use binary protocol
-	return &gofkav1.OffsetFetchResponse{}, fmt.Errorf("use binary protocol for offset fetch requests")
+	if err := w.requireCoordinator(req.GroupId); err != nil {
+		return &gofkav1.OffsetFetchResponse{Offset: -1, Error: err.Error()}, nil
+	}
+	offset, err := w.broker.offsetManager.fetchOffsetLocal(req.GroupId, req.Topic, req.Partition)
+	if err != nil {
+		return &gofkav1.OffsetFetchResponse{Offset: -1, Error: err.Error()}, nil
+	}
+	return &gofkav1.OffsetFetchResponse{Offset: offset}, nil
 }
 
-// JoinGroup implements the gRPC JoinGroup method
+// JoinGroup handles a proxied group join on the group's coordinator.
 func (w *grpcBrokerWrapper) JoinGroup(ctx context.Context, req *gofkav1.JoinGroupRequest) (*gofkav1.JoinGroupResponse, error) {
-	// Not implemented via gRPC - use binary protocol
-	return &gofkav1.JoinGroupResponse{}, fmt.Errorf("use binary protocol for join group requests")
+	if err := w.requireCoordinator(req.GroupId); err != nil {
+		return &gofkav1.JoinGroupResponse{Error: err.Error()}, nil
+	}
+	group, err := w.broker.consumerGroupCoordinator.joinGroupInternal(
+		req.GroupId, req.MemberId, req.ClientId, req.ClientHost, "", req.SessionTimeout, req.Subscriptions)
+	if err != nil {
+		return &gofkav1.JoinGroupResponse{Error: err.Error()}, nil
+	}
+	return &gofkav1.JoinGroupResponse{
+		GroupId:    group.GetGroupID(),
+		Generation: group.GetGeneration(),
+		MemberId:   req.MemberId,
+		LeaderId:   group.GetLeaderID(),
+	}, nil
 }
 
-// Heartbeat implements the gRPC Heartbeat method
+// Heartbeat handles a proxied consumer heartbeat on the group's coordinator.
 func (w *grpcBrokerWrapper) Heartbeat(ctx context.Context, req *gofkav1.HeartbeatRequest) (*gofkav1.HeartbeatResponse, error) {
-	// Not implemented via gRPC - use binary protocol
-	return &gofkav1.HeartbeatResponse{}, fmt.Errorf("use binary protocol for heartbeat requests")
+	if err := w.requireCoordinator(req.GroupId); err != nil {
+		return &gofkav1.HeartbeatResponse{Success: false, Error: err.Error()}, nil
+	}
+	if err := w.broker.consumerGroupCoordinator.heartbeatLocal(req.GroupId, req.MemberId, req.Generation); err != nil {
+		return &gofkav1.HeartbeatResponse{Success: false, Error: err.Error()}, nil
+	}
+	return &gofkav1.HeartbeatResponse{Success: true}, nil
 }
 
-// SyncGroup implements the gRPC SyncGroup method
+// SyncGroup handles a proxied group sync on the group's coordinator.
 func (w *grpcBrokerWrapper) SyncGroup(ctx context.Context, req *gofkav1.SyncGroupRequest) (*gofkav1.SyncGroupResponse, error) {
-	// Not implemented via gRPC - use binary protocol
-	return &gofkav1.SyncGroupResponse{}, fmt.Errorf("use binary protocol for sync group requests")
+	if err := w.requireCoordinator(req.GroupId); err != nil {
+		return &gofkav1.SyncGroupResponse{Error: err.Error()}, nil
+	}
+	group, err := w.broker.consumerGroupCoordinator.syncGroupLocal(req.GroupId, req.MemberId, req.Generation)
+	if err != nil {
+		return &gofkav1.SyncGroupResponse{Error: err.Error()}, nil
+	}
+	return &gofkav1.SyncGroupResponse{
+		AssignedPartitions: group.GetAssignments()[req.MemberId],
+		Generation:         group.GetGeneration(),
+	}, nil
 }
 
-// LeaveGroup implements the gRPC LeaveGroup method
+// LeaveGroup handles a proxied group leave on the group's coordinator.
 func (w *grpcBrokerWrapper) LeaveGroup(ctx context.Context, req *gofkav1.LeaveGroupRequest) (*gofkav1.LeaveGroupResponse, error) {
-	// Not implemented via gRPC - use binary protocol
-	return &gofkav1.LeaveGroupResponse{}, fmt.Errorf("use binary protocol for leave group requests")
+	if err := w.requireCoordinator(req.GroupId); err != nil {
+		return &gofkav1.LeaveGroupResponse{Success: false, Error: err.Error()}, nil
+	}
+	if err := w.broker.consumerGroupCoordinator.leaveGroupLocal(req.GroupId, req.MemberId); err != nil {
+		return &gofkav1.LeaveGroupResponse{Success: false, Error: err.Error()}, nil
+	}
+	return &gofkav1.LeaveGroupResponse{Success: true}, nil
 }

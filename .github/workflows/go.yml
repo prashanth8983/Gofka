@@ -1,0 +1,52 @@
+name: Go
+
+on:
+  push:
+    branches: [main, production-grade]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+
+jobs:
+  unit:
+    name: Build, vet, unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Unit tests
+        run: go test ./pkg/... -count=1 -timeout 600s
+
+  race:
+    name: Race detector
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      # checkptr is disabled because boltdb v1.3.1 (via hashicorp/raft-boltdb)
+      # trips a known checkptr false positive under the race detector.
+      - name: Race tests
+        run: go test -race -gcflags=all=-d=checkptr=0 ./pkg/... -count=1 -timeout 900s
+
+  integration:
+    name: Multi-broker integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Integration tests
+        run: go test ./test/integration/ -count=1 -timeout 900s -v

@@ -1,0 +1,93 @@
+# 3-broker Gofka cluster.
+#
+# DESIGN NOTE — single shared network namespace:
+# The Raft transport (pkg/kraft/consensus.go) always binds and advertises
+# 127.0.0.1:<port>, regardless of the host in --raft.addr. Raft traffic can
+# therefore only flow over loopback, so the three brokers share broker1's
+# network namespace (network_mode: "service:broker1") and use disjoint port
+# ranges — exactly the layout the integration test harness uses on one host.
+#
+# Port layout (gRPC = client+1000, metrics = client+2000, raft = client+10000):
+#   broker1: client 9092, gRPC 10092, metrics 11092, raft 19092
+#   broker2: client 9093, gRPC 10093, metrics 11093, raft 19093
+#   broker3: client 9094, gRPC 10094, metrics 11094, raft 19094
+#
+# Brokers advertise --addr=127.0.0.1:909x. Clients on the docker host can use
+# those addresses as-is because all client ports are published to localhost.
+
+services:
+  broker1:
+    build:
+      context: ..
+    image: gofka:latest
+    command:
+      - --node.id=broker1
+      - --addr=127.0.0.1:9092
+      - --raft.addr=127.0.0.1:19092
+      - --bootstrap
+    ports:
+      # Client ports for all three brokers (broker1 owns the shared namespace).
+      - "9092:9092"
+      - "9093:9093"
+      - "9094:9094"
+      # Metrics / health HTTP ports.
+      - "11092:11092"
+      - "11093:11093"
+      - "11094:11094"
+    volumes:
+      - broker1-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:11092/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  broker2:
+    image: gofka:latest
+    # Join broker1's network namespace so Raft over loopback works.
+    network_mode: "service:broker1"
+    command:
+      - --node.id=broker2
+      - --addr=127.0.0.1:9093
+      - --raft.addr=127.0.0.1:19093
+      - --peers=127.0.0.1:19092
+    volumes:
+      - broker2-data:/data
+    depends_on:
+      broker1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:11093/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  broker3:
+    image: gofka:latest
+    network_mode: "service:broker1"
+    command:
+      - --node.id=broker3
+      - --addr=127.0.0.1:9094
+      - --raft.addr=127.0.0.1:19094
+      - --peers=127.0.0.1:19092
+    volumes:
+      - broker3-data:/data
+    depends_on:
+      broker1:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:11094/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  broker1-data:
+  broker2-data:
+  broker3-data:

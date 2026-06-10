@@ -3,18 +3,18 @@ package logger
 import (
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
+// The global logger is swapped atomically so Init can be called while other
+// goroutines are logging (e.g. multiple brokers in one test process).
 var (
-	// Global logger instance
-	log *zap.Logger
-
-	// Sugar logger for convenience
-	sugar *zap.SugaredLogger
+	log   atomic.Pointer[zap.Logger]
+	sugar atomic.Pointer[zap.SugaredLogger]
 )
 
 // Config represents logger configuration
@@ -85,14 +85,15 @@ func Init(cfg Config) error {
 	core := zapcore.NewCore(encoder, writer, level)
 
 	// Create logger
-	log = zap.New(core, zap.AddCaller(), zap.AddStacktrace(zapcore.ErrorLevel))
+	l := zap.New(core, zap.AddCaller(), zap.AddStacktrace(zapcore.ErrorLevel))
 
 	// Add component field
 	if cfg.Component != "" {
-		log = log.With(zap.String("component", cfg.Component))
+		l = l.With(zap.String("component", cfg.Component))
 	}
 
-	sugar = log.Sugar()
+	log.Store(l)
+	sugar.Store(l.Sugar())
 
 	return nil
 }
@@ -109,18 +110,20 @@ func InitDefault(component string) {
 
 // Get returns the global logger instance
 func Get() *zap.Logger {
-	if log == nil {
-		InitDefault("gofka")
+	if l := log.Load(); l != nil {
+		return l
 	}
-	return log
+	InitDefault("gofka")
+	return log.Load()
 }
 
 // Sugar returns the sugared logger instance
 func Sugar() *zap.SugaredLogger {
-	if sugar == nil {
-		InitDefault("gofka")
+	if s := sugar.Load(); s != nil {
+		return s
 	}
-	return sugar
+	InitDefault("gofka")
+	return sugar.Load()
 }
 
 // Debug logs a debug message

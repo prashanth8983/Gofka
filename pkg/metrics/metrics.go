@@ -1,6 +1,8 @@
 package metrics
 
 import (
+	"strconv"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -38,6 +40,17 @@ var (
 		Name: "gofka_consumer_lag",
 		Help: "Consumer lag in number of messages",
 	}, []string{"group", "topic", "partition"})
+
+	// Replication metrics
+	UnderReplicatedPartitions = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "gofka_under_replicated_partition",
+		Help: "1 if the partition has fewer in-sync replicas than assigned replicas",
+	}, []string{"topic", "partition"})
+
+	HighWatermark = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "gofka_partition_high_watermark",
+		Help: "High watermark (committed offset boundary) of led partitions",
+	}, []string{"topic", "partition"})
 
 	// Storage metrics
 	LogSegments = promauto.NewGaugeVec(prometheus.GaugeOpts{
@@ -143,13 +156,13 @@ var (
 
 // RecordProducedMessage records a produced message
 func RecordProducedMessage(topic string, partition int32, size int) {
-	MessagesProduced.WithLabelValues(topic, string(partition)).Inc()
+	MessagesProduced.WithLabelValues(topic, strconv.Itoa(int(partition))).Inc()
 	MessageSize.WithLabelValues(topic, "produce").Observe(float64(size))
 }
 
 // RecordConsumedMessage records a consumed message
 func RecordConsumedMessage(topic string, partition int32, group string, size int) {
-	MessagesConsumed.WithLabelValues(topic, string(partition), group).Inc()
+	MessagesConsumed.WithLabelValues(topic, strconv.Itoa(int(partition)), group).Inc()
 	MessageSize.WithLabelValues(topic, "consume").Observe(float64(size))
 }
 

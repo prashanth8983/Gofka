@@ -6,46 +6,80 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prashanth8983/gofka/api/v1"
 	"google.golang.org/protobuf/proto"
 )
 
-// Consumer represents a Gofka consumer client.
+// Record is a single message returned from Consume/Poll. It carries the
+// partition and offset alongside the value so callers know where each
+// message came from in a multi-partition consumer group.
+type Record struct {
+	Topic     string
+	Partition int32
+	Offset    int64
+	Value     []byte
+}
+
+// Consumer represents a Gofka consumer client. A consumer may be assigned
+// multiple partitions by the group coordinator; connections, offsets and
+// fetch state are tracked per-partition.
 type Consumer struct {
 	mu            sync.RWMutex
 	clusterClient *ClusterClient
-	leaderConn    net.Conn
-	leaderAddr    string
 	ctx           context.Context
 	cancel        context.CancelFunc
 
 	// Consumer group
-	groupID   string
-	topic     string
-	partition int32
+	groupID    string
+	memberID   string
+	generation int32
+	topic      string
 
-	// Offset management
-	offset     int64
+	// Partition assignment and per-partition state. All three maps are
+	// keyed by partition ID and are always updated together under c.mu.
+	assignedPartitions []int32
+	partitionConns     map[int32]net.Conn
+	partitionLeaders   map[int32]string // partitionID -> leader addr (for reconnect)
+	partitionOffsets   map[int32]int64  // next offset to read per partition
+
+	// nextPartitionIdx is the round-robin cursor into assignedPartitions.
+	// Incremented mod len after each fetch so no partition starves.
+	nextPartitionIdx int
+
 	autoCommit bool
 
 	// Configuration
 	timeout     time.Duration
 	batchSize   int
 	PollTimeout time.Duration
+	sec         *SecurityConfig
+
+	// Background goroutines
+	heartbeatStop chan struct{}
+	commitStop    chan struct{}
+
+	// rejoining guards against concurrent rebalance handling: only one
+	// rejoin (commit → join → sync → apply) may run at a time.
+	rejoining int32
 }
 
 // ConsumerConfig holds configuration for a consumer.
 type ConsumerConfig struct {
 	GroupID     string
 	Topic       string
-	Partition   int32
 	AutoCommit  bool
 	Timeout     time.Duration
 	BatchSize   int
 	PollTimeout time.Duration
+	// Security configures TLS/SASL for the consumer's direct connections to
+	// partition leaders. Nil inherits the ClusterClient's SecurityConfig.
+	Security *SecurityConfig
 }
 
 // NewConsumer creates a new Consumer instance.
@@ -54,7 +88,6 @@ func NewConsumer(clusterClient *ClusterClient, config *ConsumerConfig) *Consumer
 		config = &ConsumerConfig{
 			GroupID:     "default-group",
 			Topic:       "",
-			Partition:   0,
 			AutoCommit:  true,
 			Timeout:     30 * time.Second,
 			BatchSize:   100,
@@ -62,166 +95,606 @@ func NewConsumer(clusterClient *ClusterClient, config *ConsumerConfig) *Consumer
 		}
 	}
 
+	sec := config.Security
+	if sec == nil && clusterClient != nil {
+		sec = clusterClient.Security()
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 
+	hostname, _ := os.Hostname()
+	memberID := fmt.Sprintf("%s-%s-%d", config.GroupID, hostname, time.Now().UnixNano())
+
 	return &Consumer{
-		clusterClient: clusterClient,
-		ctx:           ctx,
-		cancel:        cancel,
-		groupID:       config.GroupID,
-		topic:         config.Topic,
-		partition:     config.Partition,
-		autoCommit:    config.AutoCommit,
-		timeout:       config.Timeout,
-		batchSize:     config.BatchSize,
-		PollTimeout:   config.PollTimeout,
+		clusterClient:    clusterClient,
+		ctx:              ctx,
+		cancel:           cancel,
+		groupID:          config.GroupID,
+		memberID:         memberID,
+		topic:            config.Topic,
+		autoCommit:       config.AutoCommit,
+		timeout:          config.Timeout,
+		batchSize:        config.BatchSize,
+		PollTimeout:      config.PollTimeout,
+		sec:              sec,
+		partitionConns:   make(map[int32]net.Conn),
+		partitionLeaders: make(map[int32]string),
+		partitionOffsets: make(map[int32]int64),
+		heartbeatStop:    make(chan struct{}),
+		commitStop:       make(chan struct{}),
 	}
 }
 
-// Connect establishes a connection to the leader for a given topic and partition.
-func (c *Consumer) Connect() error {
+// Close closes the consumer, leaving the consumer group and stopping
+// background goroutines.
+func (c *Consumer) Close() error {
+	c.cancel()
+
+	select {
+	case c.heartbeatStop <- struct{}{}:
+	default:
+	}
+	select {
+	case c.commitStop <- struct{}{}:
+	default:
+	}
+
+	if c.groupID != "" && c.memberID != "" {
+		_ = c.clusterClient.LeaveGroup(c.groupID, c.memberID)
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// If already connected to the leader, return
-	if c.leaderConn != nil {
-		return nil
+	var firstErr error
+	for p, conn := range c.partitionConns {
+		if err := conn.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		delete(c.partitionConns, p)
 	}
+	return firstErr
+}
 
-	// Get metadata for the topic
+// resolvePartitionLeaders looks up metadata for the subscribed topic and
+// records the leader address for each assigned partition. Must be called
+// with c.mu held.
+func (c *Consumer) resolvePartitionLeaders() error {
 	metadataResp, err := c.clusterClient.GetMetadata([]string{c.topic})
 	if err != nil {
 		return fmt.Errorf("failed to get metadata: %w", err)
 	}
 
-	// Find the topic and partition metadata
-	var targetPartition *gofkav1.PartitionMetadata
-	for _, t := range metadataResp.Topics {
-		if t.Name == c.topic {
-			for _, part := range t.Partitions {
-				if part.Id == c.partition {
-					targetPartition = part
-					break
-				}
-			}
-			break
-		}
-	}
-
-	if targetPartition == nil {
-		return fmt.Errorf("topic %s or partition %d not found in metadata", c.topic, c.partition)
-	}
-
-	// Find the leader broker
-	var leaderBroker *gofkav1.BrokerMetadata
+	brokerAddrs := make(map[string]string, len(metadataResp.Brokers))
 	for _, b := range metadataResp.Brokers {
-		if b.Id == targetPartition.Leader {
-			leaderBroker = b
-			break
+		brokerAddrs[b.Id] = b.Addr
+	}
+
+	partitionLeaderID := make(map[int32]string)
+	for _, t := range metadataResp.Topics {
+		if t.Name != c.topic {
+			continue
+		}
+		for _, part := range t.Partitions {
+			partitionLeaderID[part.Id] = part.Leader
 		}
 	}
 
-	if leaderBroker == nil {
-		return fmt.Errorf("leader broker %s not found in metadata", targetPartition.Leader)
+	for _, p := range c.assignedPartitions {
+		leaderID, ok := partitionLeaderID[p]
+		if !ok {
+			return fmt.Errorf("partition %d not found in metadata for topic %s", p, c.topic)
+		}
+		addr, ok := brokerAddrs[leaderID]
+		if !ok {
+			return fmt.Errorf("leader broker %s for partition %d not found in metadata", leaderID, p)
+		}
+		c.partitionLeaders[p] = addr
 	}
 
-	// Connect to the leader broker
-	conn, err := net.DialTimeout("tcp", leaderBroker.Addr, c.timeout)
+	return nil
+}
+
+// connForPartition returns a cached connection to the leader of the given
+// partition, dialing a new one if necessary. Takes c.mu internally.
+func (c *Consumer) connForPartition(partition int32) (net.Conn, error) {
+	c.mu.RLock()
+	conn, ok := c.partitionConns[partition]
+	addr := c.partitionLeaders[partition]
+	c.mu.RUnlock()
+
+	if ok {
+		return conn, nil
+	}
+	if addr == "" {
+		// Leader not yet resolved for this partition — do it now.
+		c.mu.Lock()
+		if err := c.resolvePartitionLeaders(); err != nil {
+			c.mu.Unlock()
+			return nil, err
+		}
+		addr = c.partitionLeaders[partition]
+		c.mu.Unlock()
+		if addr == "" {
+			return nil, fmt.Errorf("no leader known for partition %d", partition)
+		}
+	}
+
+	newConn, err := dialBroker(addr, c.timeout, c.sec)
 	if err != nil {
-		return fmt.Errorf("failed to connect to leader broker %s: %w", leaderBroker.Addr, err)
+		return nil, fmt.Errorf("failed to connect to leader %s for partition %d: %w", addr, partition, err)
 	}
 
-	c.leaderConn = conn
-	c.leaderAddr = leaderBroker.Addr
-
-	return nil
-}
-
-// Close closes the consumer connection.
-func (c *Consumer) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.leaderConn != nil {
-		c.cancel()
-		return c.leaderConn.Close()
+	// Another goroutine may have raced us — close ours and return the cached one.
+	if existing, ok := c.partitionConns[partition]; ok {
+		c.mu.Unlock()
+		newConn.Close()
+		return existing, nil
 	}
-	return nil
+	c.partitionConns[partition] = newConn
+	c.mu.Unlock()
+
+	return newConn, nil
 }
 
-// Subscribe subscribes to a topic.
+// dropConn drops the cached connection for a partition so the next fetch
+// will reconnect. Used on network errors.
+func (c *Consumer) dropConn(partition int32) {
+	c.mu.Lock()
+	if conn, ok := c.partitionConns[partition]; ok {
+		conn.Close()
+		delete(c.partitionConns, partition)
+	}
+	c.mu.Unlock()
+}
+
+// Subscribe subscribes to a topic and joins the consumer group. It performs
+// the JoinGroup/SyncGroup handshake, fetches committed offsets for every
+// assigned partition, resolves leaders, and starts the background
+// heartbeat and auto-commit loops. The initial join shares the same
+// join→sync→apply path used for rebalances (joinAndSync), so there is a
+// single code path for assignment changes.
 func (c *Consumer) Subscribe(topic string) error {
+	c.mu.Lock()
 	c.topic = topic
-	// TODO: Implement subscription logic
+	c.mu.Unlock()
+
+	if err := c.joinAndSync(); err != nil {
+		return err
+	}
+
+	go c.heartbeatLoop()
+	if c.autoCommit {
+		go c.autoCommitLoop()
+	}
+
 	return nil
 }
 
-// Consume starts consuming messages.
-func (c *Consumer) Consume() ([][]byte, error) {
-	if err := c.Connect(); err != nil {
+// joinAndSync performs the JoinGroup/SyncGroup handshake (reusing the current
+// memberID so the coordinator treats this as the same member) and applies the
+// resulting assignment incrementally via applyAssignment.
+func (c *Consumer) joinAndSync() error {
+	c.mu.RLock()
+	groupID := c.groupID
+	memberID := c.memberID
+	topic := c.topic
+	c.mu.RUnlock()
+
+	joinResp, err := c.clusterClient.JoinGroup(
+		groupID,
+		memberID,
+		"gofka-go-client",
+		"",
+		30000, // 30s session timeout
+		[]string{topic},
+	)
+	if err != nil {
+		return fmt.Errorf("failed to join group: %w", err)
+	}
+
+	c.mu.Lock()
+	c.memberID = joinResp.MemberId
+	c.generation = joinResp.Generation
+	memberID = c.memberID
+	generation := c.generation
+	c.mu.Unlock()
+
+	syncResp, err := c.clusterClient.SyncGroup(groupID, memberID, generation)
+	if err != nil {
+		return fmt.Errorf("failed to sync group: %w", err)
+	}
+
+	c.mu.Lock()
+	c.generation = syncResp.Generation
+	c.mu.Unlock()
+
+	// Apply the new assignment incrementally: retained partitions keep their
+	// connections and offsets untouched; only revoked partitions are torn
+	// down and only newly assigned partitions fetch a committed offset.
+	c.applyAssignment(syncResp.AssignedPartitions, func(p int32) int64 {
+		committed, err := c.clusterClient.FetchOffset(groupID, topic, p)
+		if err != nil || committed < 0 {
+			return 0
+		}
+		return committed
+	})
+
+	return nil
+}
+
+// rejoin handles a rebalance notification: it best-effort commits the current
+// offsets for every owned partition (so the next owner resumes where we
+// stopped), then re-runs the join/sync handshake and applies the new
+// assignment incrementally. Concurrent rejoins collapse into one via the
+// rejoining flag.
+func (c *Consumer) rejoin() error {
+	if !atomic.CompareAndSwapInt32(&c.rejoining, 0, 1) {
+		return nil // a rejoin is already in flight
+	}
+	defer atomic.StoreInt32(&c.rejoining, 0)
+
+	// Commit what we have consumed so far for ALL currently owned partitions
+	// before any of them can be revoked. Best-effort: a failed commit only
+	// costs duplicate delivery, never lost ownership of the rebalance.
+	_ = c.CommitCurrentOffsets()
+
+	return c.joinAndSync()
+}
+
+// applyAssignment diffs newPartitions against the current assignment and
+// applies the change incrementally under c.mu:
+//   - REVOKED partitions: connection closed and removed, offset and leader
+//     entries deleted;
+//   - RETAINED partitions: connections/offsets/leaders untouched — consumption
+//     continues without interruption;
+//   - NEWLY ASSIGNED partitions: fetchOffset is consulted (outside c.mu) for
+//     the starting offset (negative values are clamped to 0).
+//
+// The round-robin cursor is reduced modulo the new assignment length so it
+// stays valid. Concurrent Consume/Poll calls are safe: they snapshot the
+// assignment under RLock and tolerate the swap.
+func (c *Consumer) applyAssignment(newPartitions []int32, fetchOffset func(partition int32) int64) {
+	c.mu.RLock()
+	oldSet := make(map[int32]bool, len(c.assignedPartitions))
+	for _, p := range c.assignedPartitions {
+		oldSet[p] = true
+	}
+	c.mu.RUnlock()
+
+	newSet := make(map[int32]bool, len(newPartitions))
+	added := make([]int32, 0)
+	for _, p := range newPartitions {
+		newSet[p] = true
+		if !oldSet[p] {
+			added = append(added, p)
+		}
+	}
+
+	// Fetch committed offsets for newly assigned partitions outside c.mu so
+	// slow lookups never block concurrent consumption.
+	addedOffsets := make(map[int32]int64, len(added))
+	for _, p := range added {
+		var off int64
+		if fetchOffset != nil {
+			off = fetchOffset(p)
+		}
+		if off < 0 {
+			off = 0
+		}
+		addedOffsets[p] = off
+	}
+
+	c.mu.Lock()
+	// Revoke: tear down state only for partitions we no longer own.
+	for p := range oldSet {
+		if newSet[p] {
+			continue
+		}
+		if conn, ok := c.partitionConns[p]; ok {
+			conn.Close()
+			delete(c.partitionConns, p)
+		}
+		delete(c.partitionOffsets, p)
+		delete(c.partitionLeaders, p)
+	}
+	// Add: start newly assigned partitions from their committed offset.
+	for _, p := range added {
+		c.partitionOffsets[p] = addedOffsets[p]
+	}
+	c.assignedPartitions = append([]int32(nil), newPartitions...)
+	if n := len(c.assignedPartitions); n > 0 {
+		c.nextPartitionIdx %= n
+	} else {
+		c.nextPartitionIdx = 0
+	}
+	// Best-effort leader resolution for the new partitions; failures here
+	// surface later in fetch (which retries resolution on demand).
+	if c.clusterClient != nil {
+		_ = c.resolvePartitionLeaders()
+	}
+	c.mu.Unlock()
+}
+
+// isRebalanceError reports whether a heartbeat error indicates that the group
+// is rebalancing (coordinator messages start with "rebalance in progress";
+// generation mismatches are matched too for older coordinators). The match is
+// substring-based because the broker wraps the coordinator's message.
+func isRebalanceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "rebalance in progress") ||
+		strings.Contains(msg, "generation mismatch")
+}
+
+// Poll fetches the next batch of records. Returns nil with no error when
+// there are no new messages available within PollTimeout.
+func (c *Consumer) Poll() ([]Record, error) {
+	records, err := c.Consume()
+	if err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		select {
+		case <-time.After(c.PollTimeout):
+		case <-c.ctx.Done():
+			return nil, c.ctx.Err()
+		}
+		return nil, nil
+	}
+	return records, nil
+}
+
+// Consume walks the assigned partitions in round-robin order, returning
+// records from the first partition with new data. Returns an empty slice
+// (no error) if every partition is caught up.
+func (c *Consumer) Consume() ([]Record, error) {
+	c.mu.RLock()
+	partitions := append([]int32(nil), c.assignedPartitions...)
+	startIdx := c.nextPartitionIdx
+	c.mu.RUnlock()
+
+	if len(partitions) == 0 {
+		return nil, nil
+	}
+
+	// Walk all partitions at most once, starting from the round-robin cursor.
+	for i := 0; i < len(partitions); i++ {
+		idx := (startIdx + i) % len(partitions)
+		p := partitions[idx]
+
+		records, err := c.fetchPartition(p)
+		if err != nil {
+			// Advance the cursor so a single broken partition doesn't
+			// permanently block the others.
+			c.advanceCursor(len(partitions))
+			return nil, err
+		}
+		if len(records) > 0 {
+			// Next call resumes from the partition after this one.
+			c.mu.Lock()
+			c.nextPartitionIdx = (idx + 1) % len(partitions)
+			c.mu.Unlock()
+			return records, nil
+		}
+	}
+
+	// All partitions returned empty. Advance cursor anyway so the next poll
+	// starts from a different partition.
+	c.advanceCursor(len(partitions))
+	return nil, nil
+}
+
+// advanceCursor moves the round-robin index forward by one position.
+func (c *Consumer) advanceCursor(n int) {
+	if n == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.nextPartitionIdx = (c.nextPartitionIdx + 1) % n
+	c.mu.Unlock()
+}
+
+// fetchPartition issues a single ConsumeRequest for one partition and
+// advances that partition's offset by the number of messages returned.
+func (c *Consumer) fetchPartition(partition int32) ([]Record, error) {
+	c.mu.RLock()
+	topic := c.topic
+	offset := c.partitionOffsets[partition]
+	c.mu.RUnlock()
+
+	conn, err := c.connForPartition(partition)
+	if err != nil {
 		return nil, err
 	}
 
-	// Create the request
 	req := &gofkav1.Request{
 		Value: &gofkav1.Request_ConsumeRequest{
 			ConsumeRequest: &gofkav1.ConsumeRequest{
-				Topic:     c.topic,
-				Partition: c.partition,
-				Offset:    c.offset,
+				Topic:     topic,
+				Partition: partition,
+				Offset:    offset,
 			},
 		},
 	}
 
-	// Marshal the request
 	reqBuf, err := proto.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	// Write the request length
-	if err := binary.Write(c.leaderConn, binary.BigEndian, uint32(len(reqBuf))); err != nil {
-		return nil, fmt.Errorf("failed to write request length: %w", err)
+	conn.SetWriteDeadline(time.Now().Add(c.timeout))
+	if err := binary.Write(conn, binary.BigEndian, uint32(len(reqBuf))); err != nil {
+		c.dropConn(partition)
+		return nil, fmt.Errorf("write length failed for partition %d: %w", partition, err)
+	}
+	if _, err := conn.Write(reqBuf); err != nil {
+		c.dropConn(partition)
+		return nil, fmt.Errorf("write request failed for partition %d: %w", partition, err)
 	}
 
-	// Write the request
-	if _, err := c.leaderConn.Write(reqBuf); err != nil {
-		return nil, fmt.Errorf("failed to write request: %w", err)
-	}
-
-	// Read the response length
+	conn.SetReadDeadline(time.Now().Add(c.timeout))
 	lenBuf := make([]byte, 4)
-	if _, err := io.ReadFull(c.leaderConn, lenBuf); err != nil {
-		return nil, fmt.Errorf("failed to read response length: %w", err)
+	if _, err := io.ReadFull(conn, lenBuf); err != nil {
+		c.dropConn(partition)
+		return nil, fmt.Errorf("read length failed for partition %d: %w", partition, err)
 	}
 	msgLen := binary.BigEndian.Uint32(lenBuf)
 
-	// Read the response
 	respBuf := make([]byte, msgLen)
-	if _, err := io.ReadFull(c.leaderConn, respBuf); err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
+	if _, err := io.ReadFull(conn, respBuf); err != nil {
+		c.dropConn(partition)
+		return nil, fmt.Errorf("read response failed for partition %d: %w", partition, err)
 	}
 
-	// Unmarshal the response
 	resp := &gofkav1.Response{}
 	if err := proto.Unmarshal(respBuf, resp); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
-	// Get the consume response
 	consumeResp, ok := resp.Value.(*gofkav1.Response_ConsumeResponse)
 	if !ok {
 		return nil, fmt.Errorf("unexpected response type: %T", resp.Value)
 	}
 
-	// Update the offset
-	c.offset += int64(len(consumeResp.ConsumeResponse.Messages))
+	msgs := consumeResp.ConsumeResponse.Messages
+	if len(msgs) == 0 {
+		return nil, nil
+	}
 
-	return consumeResp.ConsumeResponse.Messages, nil
+	records := make([]Record, len(msgs))
+	for i, m := range msgs {
+		records[i] = Record{
+			Topic:     topic,
+			Partition: partition,
+			Offset:    offset + int64(i),
+			Value:     m,
+		}
+	}
+
+	c.mu.Lock()
+	c.partitionOffsets[partition] = offset + int64(len(msgs))
+	c.mu.Unlock()
+
+	return records, nil
 }
 
-// CommitOffset commits the current offset.
-func (c *Consumer) CommitOffset(offset int64) error {
-	c.offset = offset
-	return nil
+// CommitOffset commits the given offset for a specific partition.
+func (c *Consumer) CommitOffset(partition int32, offset int64) error {
+	c.mu.RLock()
+	groupID := c.groupID
+	topic := c.topic
+	c.mu.RUnlock()
+
+	return c.clusterClient.CommitOffset(groupID, topic, partition, offset, "")
+}
+
+// CommitCurrentOffsets commits the current next-to-read offset for every
+// assigned partition. Errors are surfaced as a combined error listing
+// every partition that failed.
+func (c *Consumer) CommitCurrentOffsets() error {
+	c.mu.RLock()
+	topic := c.topic
+	groupID := c.groupID
+	commits := make(map[int32]int64, len(c.partitionOffsets))
+	for p, off := range c.partitionOffsets {
+		commits[p] = off
+	}
+	c.mu.RUnlock()
+
+	var firstErr error
+	for p, off := range commits {
+		if off <= 0 {
+			continue
+		}
+		if err := c.clusterClient.CommitOffset(groupID, topic, p, off, ""); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("commit partition %d: %w", p, err)
+		}
+	}
+	return firstErr
+}
+
+// GetAssignedPartitions returns the partitions assigned to this consumer.
+func (c *Consumer) GetAssignedPartitions() []int32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return append([]int32{}, c.assignedPartitions...)
+}
+
+// GetPartitionOffset returns the next-to-read offset for a partition.
+func (c *Consumer) GetPartitionOffset(partition int32) int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.partitionOffsets[partition]
+}
+
+// SetPartitionOffset sets the next-to-read offset for a partition (for seeking).
+func (c *Consumer) SetPartitionOffset(partition int32, offset int64) {
+	c.mu.Lock()
+	c.partitionOffsets[partition] = offset
+	c.mu.Unlock()
+}
+
+// heartbeatLoop sends periodic heartbeats to the consumer group coordinator.
+// A "rebalance in progress" (or generation mismatch) response triggers an
+// incremental rejoin; any other error is tolerated, but three consecutive
+// failures also trigger a rejoin in case this member was expelled.
+func (c *Consumer) heartbeatLoop() {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	consecutiveFailures := 0
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.heartbeatStop:
+			return
+		case <-ticker.C:
+			c.mu.RLock()
+			groupID := c.groupID
+			memberID := c.memberID
+			generation := c.generation
+			c.mu.RUnlock()
+
+			if groupID == "" || memberID == "" {
+				continue
+			}
+			err := c.clusterClient.Heartbeat(groupID, memberID, generation)
+			if err == nil {
+				consecutiveFailures = 0
+				continue
+			}
+			if isRebalanceError(err) {
+				consecutiveFailures = 0
+				_ = c.rejoin()
+				continue
+			}
+			consecutiveFailures++
+			if consecutiveFailures >= 3 {
+				consecutiveFailures = 0
+				_ = c.rejoin()
+			}
+		}
+	}
+}
+
+// autoCommitLoop periodically commits current per-partition offsets.
+func (c *Consumer) autoCommitLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.commitStop:
+			return
+		case <-ticker.C:
+			_ = c.CommitCurrentOffsets()
+		}
+	}
 }

@@ -23,20 +23,40 @@ type ClusterClient struct {
 
 	// Configuration
 	timeout time.Duration
+	sec     *SecurityConfig
 }
 
-// NewClusterClient creates a new ClusterClient instance.
+// NewClusterClient creates a new ClusterClient instance using plain TCP and
+// no authentication.
 func NewClusterClient(addr string, timeout time.Duration) *ClusterClient {
+	return NewClusterClientWithSecurity(addr, timeout, nil)
+}
+
+// NewClusterClientWithSecurity creates a ClusterClient whose connections are
+// secured per sec (TLS and/or SASL). A nil sec behaves exactly like
+// NewClusterClient.
+func NewClusterClientWithSecurity(addr string, timeout time.Duration, sec *SecurityConfig) *ClusterClient {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ClusterClient{
 		addr:    addr,
 		ctx:     ctx,
 		cancel:  cancel,
 		timeout: timeout,
+		sec:     sec,
 	}
 }
 
-// Connect establishes a connection to a broker.
+// Security returns the connection security configuration this client was
+// created with (nil for plaintext/unauthenticated). Producers and consumers
+// inherit it for their direct partition-leader connections unless overridden.
+func (c *ClusterClient) Security() *SecurityConfig {
+	return c.sec
+}
+
+// Connect establishes a connection to a broker, performing the TLS and SASL
+// handshakes when configured. Because every reconnect goes through Connect,
+// a connection dropped by roundTrip is automatically re-authenticated on the
+// next call.
 func (c *ClusterClient) Connect() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -45,7 +65,7 @@ func (c *ClusterClient) Connect() error {
 		return nil
 	}
 
-	conn, err := net.DialTimeout("tcp", c.addr, c.timeout)
+	conn, err := dialBroker(c.addr, c.timeout, c.sec)
 	if err != nil {
 		return fmt.Errorf("failed to connect to broker: %w", err)
 	}
@@ -66,18 +86,20 @@ func (c *ClusterClient) Close() error {
 	return nil
 }
 
-// GetMetadata fetches cluster metadata.
-func (c *ClusterClient) GetMetadata(topics []string) (*gofkav1.MetadataResponse, error) {
+// roundTrip sends a request and reads the matching response. The connection
+// is used serially under the lock; on any I/O error the connection is dropped
+// so the next call reconnects.
+func (c *ClusterClient) roundTrip(req *gofkav1.Request) (*gofkav1.Response, error) {
 	if err := c.Connect(); err != nil {
 		return nil, err
 	}
 
-	req := &gofkav1.Request{
-		Value: &gofkav1.Request_MetadataRequest{
-			MetadataRequest: &gofkav1.MetadataRequest{
-				Topics: topics,
-			},
-		},
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	conn := c.conn
+	if conn == nil {
+		return nil, fmt.Errorf("not connected")
 	}
 
 	reqBuf, err := proto.Marshal(req)
@@ -85,23 +107,30 @@ func (c *ClusterClient) GetMetadata(topics []string) (*gofkav1.MetadataResponse,
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	if err := binary.Write(c.conn, binary.BigEndian, uint32(len(reqBuf))); err != nil {
-		return nil, fmt.Errorf("failed to write request length: %w", err)
+	fail := func(stage string, err error) (*gofkav1.Response, error) {
+		conn.Close()
+		c.conn = nil
+		return nil, fmt.Errorf("%s: %w", stage, err)
 	}
 
-	if _, err := c.conn.Write(reqBuf); err != nil {
-		return nil, fmt.Errorf("failed to write request: %w", err)
+	conn.SetWriteDeadline(time.Now().Add(c.timeout))
+	if err := binary.Write(conn, binary.BigEndian, uint32(len(reqBuf))); err != nil {
+		return fail("failed to write request length", err)
+	}
+	if _, err := conn.Write(reqBuf); err != nil {
+		return fail("failed to write request", err)
 	}
 
+	conn.SetReadDeadline(time.Now().Add(c.timeout))
 	lenBuf := make([]byte, 4)
-	if _, err := io.ReadFull(c.conn, lenBuf); err != nil {
-		return nil, fmt.Errorf("failed to read response length: %w", err)
+	if _, err := io.ReadFull(conn, lenBuf); err != nil {
+		return fail("failed to read response length", err)
 	}
 	msgLen := binary.BigEndian.Uint32(lenBuf)
 
 	respBuf := make([]byte, msgLen)
-	if _, err := io.ReadFull(c.conn, respBuf); err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
+	if _, err := io.ReadFull(conn, respBuf); err != nil {
+		return fail("failed to read response", err)
 	}
 
 	resp := &gofkav1.Response{}
@@ -109,21 +138,30 @@ func (c *ClusterClient) GetMetadata(topics []string) (*gofkav1.MetadataResponse,
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
+	return resp, nil
+}
+
+// GetMetadata fetches cluster metadata.
+func (c *ClusterClient) GetMetadata(topics []string) (*gofkav1.MetadataResponse, error) {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_MetadataRequest{
+			MetadataRequest: &gofkav1.MetadataRequest{Topics: topics},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	metadataResp, ok := resp.Value.(*gofkav1.Response_MetadataResponse)
 	if !ok {
 		return nil, fmt.Errorf("unexpected response type: %T", resp.Value)
 	}
-
 	return metadataResp.MetadataResponse, nil
 }
 
 // CreateTopic sends a CreateTopicRequest to the broker.
 func (c *ClusterClient) CreateTopic(topicName string, numPartitions, replicationFactor int32) (*gofkav1.CreateTopicResponse, error) {
-	if err := c.Connect(); err != nil {
-		return nil, err
-	}
-
-	req := &gofkav1.Request{
+	resp, err := c.roundTrip(&gofkav1.Request{
 		Value: &gofkav1.Request_CreateTopicRequest{
 			CreateTopicRequest: &gofkav1.CreateTopicRequest{
 				TopicName:         topicName,
@@ -131,41 +169,193 @@ func (c *ClusterClient) CreateTopic(topicName string, numPartitions, replication
 				ReplicationFactor: replicationFactor,
 			},
 		},
-	}
-
-	reqBuf, err := proto.Marshal(req)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
-	}
-
-	if err := binary.Write(c.conn, binary.BigEndian, uint32(len(reqBuf))); err != nil {
-		return nil, fmt.Errorf("failed to write request length: %w", err)
-	}
-
-	if _, err := c.conn.Write(reqBuf); err != nil {
-		return nil, fmt.Errorf("failed to write request: %w", err)
-	}
-
-	lenBuf := make([]byte, 4)
-	if _, err := io.ReadFull(c.conn, lenBuf); err != nil {
-		return nil, fmt.Errorf("failed to read response length: %w", err)
-	}
-	msgLen := binary.BigEndian.Uint32(lenBuf)
-
-	respBuf := make([]byte, msgLen)
-	if _, err := io.ReadFull(c.conn, respBuf); err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	}
-
-	resp := &gofkav1.Response{}
-	if err := proto.Unmarshal(respBuf, resp); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+		return nil, err
 	}
 
 	createTopicResp, ok := resp.Value.(*gofkav1.Response_CreateTopicResponse)
 	if !ok {
 		return nil, fmt.Errorf("unexpected response type: %T", resp.Value)
 	}
-
 	return createTopicResp.CreateTopicResponse, nil
+}
+
+// DeleteTopic sends a DeleteTopicRequest to the broker. Deleting a topic
+// that does not exist is a no-op on the broker side.
+func (c *ClusterClient) DeleteTopic(topicName string) error {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_DeleteTopicRequest{
+			DeleteTopicRequest: &gofkav1.DeleteTopicRequest{
+				TopicName: topicName,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	deleteResp, ok := resp.Value.(*gofkav1.Response_DeleteTopicResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if !deleteResp.DeleteTopicResponse.Success {
+		return fmt.Errorf("delete topic failed: %s", deleteResp.DeleteTopicResponse.Error)
+	}
+	return nil
+}
+
+// JoinGroup joins a consumer group and returns the coordinator's response
+// (member ID and generation).
+func (c *ClusterClient) JoinGroup(groupID, memberID, clientID, clientHost string, sessionTimeout int32, subscriptions []string) (*gofkav1.JoinGroupResponse, error) {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_JoinGroupRequest{
+			JoinGroupRequest: &gofkav1.JoinGroupRequest{
+				GroupId:        groupID,
+				MemberId:       memberID,
+				ClientId:       clientID,
+				ClientHost:     clientHost,
+				SessionTimeout: sessionTimeout,
+				Subscriptions:  subscriptions,
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	joinResp, ok := resp.Value.(*gofkav1.Response_JoinGroupResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if joinResp.JoinGroupResponse.Error != "" {
+		return nil, fmt.Errorf("join group failed: %s", joinResp.JoinGroupResponse.Error)
+	}
+	return joinResp.JoinGroupResponse, nil
+}
+
+// SyncGroup completes the rebalance handshake and returns the partitions
+// assigned to this member.
+func (c *ClusterClient) SyncGroup(groupID, memberID string, generation int32) (*gofkav1.SyncGroupResponse, error) {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_SyncGroupRequest{
+			SyncGroupRequest: &gofkav1.SyncGroupRequest{
+				GroupId:    groupID,
+				MemberId:   memberID,
+				Generation: generation,
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	syncResp, ok := resp.Value.(*gofkav1.Response_SyncGroupResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if syncResp.SyncGroupResponse.Error != "" {
+		return nil, fmt.Errorf("sync group failed: %s", syncResp.SyncGroupResponse.Error)
+	}
+	return syncResp.SyncGroupResponse, nil
+}
+
+// Heartbeat notifies the coordinator that this member is alive.
+func (c *ClusterClient) Heartbeat(groupID, memberID string, generation int32) error {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_HeartbeatRequest{
+			HeartbeatRequest: &gofkav1.HeartbeatRequest{
+				GroupId:    groupID,
+				MemberId:   memberID,
+				Generation: generation,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	hbResp, ok := resp.Value.(*gofkav1.Response_HeartbeatResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if !hbResp.HeartbeatResponse.Success {
+		return fmt.Errorf("heartbeat failed: %s", hbResp.HeartbeatResponse.Error)
+	}
+	return nil
+}
+
+// LeaveGroup removes this member from the consumer group, triggering a
+// rebalance of its partitions.
+func (c *ClusterClient) LeaveGroup(groupID, memberID string) error {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_LeaveGroupRequest{
+			LeaveGroupRequest: &gofkav1.LeaveGroupRequest{
+				GroupId:  groupID,
+				MemberId: memberID,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	leaveResp, ok := resp.Value.(*gofkav1.Response_LeaveGroupResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if !leaveResp.LeaveGroupResponse.Success {
+		return fmt.Errorf("leave group failed: %s", leaveResp.LeaveGroupResponse.Error)
+	}
+	return nil
+}
+
+// CommitOffset commits a consumed offset for a group/topic/partition.
+func (c *ClusterClient) CommitOffset(groupID, topic string, partition int32, offset int64, metadata string) error {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_OffsetCommitRequest{
+			OffsetCommitRequest: &gofkav1.OffsetCommitRequest{
+				GroupId:   groupID,
+				Topic:     topic,
+				Partition: partition,
+				Offset:    offset,
+				Metadata:  metadata,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	commitResp, ok := resp.Value.(*gofkav1.Response_OffsetCommitResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if !commitResp.OffsetCommitResponse.Success {
+		return fmt.Errorf("offset commit failed: %s", commitResp.OffsetCommitResponse.Error)
+	}
+	return nil
+}
+
+// FetchOffset returns the last committed offset for a group/topic/partition,
+// or -1 if none has been committed.
+func (c *ClusterClient) FetchOffset(groupID, topic string, partition int32) (int64, error) {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_OffsetFetchRequest{
+			OffsetFetchRequest: &gofkav1.OffsetFetchRequest{
+				GroupId:   groupID,
+				Topic:     topic,
+				Partition: partition,
+			},
+		},
+	})
+	if err != nil {
+		return -1, err
+	}
+
+	fetchResp, ok := resp.Value.(*gofkav1.Response_OffsetFetchResponse)
+	if !ok {
+		return -1, fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	return fetchResp.OffsetFetchResponse.Offset, nil
 }

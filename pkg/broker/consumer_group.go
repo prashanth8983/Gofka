@@ -6,14 +6,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
+	gofkav1 "github.com/prashanth8983/gofka/api/v1"
 	"github.com/prashanth8983/gofka/pkg/logger"
 	"github.com/prashanth8983/gofka/pkg/network/protocol"
 )
+
+// ErrRebalanceInProgress is the message prefix used by heartbeat responses to
+// tell a member that the group is rebalancing (or that the member's generation
+// is stale) and it must re-join/re-sync. Clients match on this prefix; do not
+// change it without updating pkg/client.
+const ErrRebalanceInProgress = "rebalance in progress"
 
 // ConsumerGroupCoordinator manages consumer groups and their partition assignments
 type ConsumerGroupCoordinator struct {
@@ -27,7 +35,11 @@ type ConsumerGroupCoordinator struct {
 	members     map[string]*ConsumerMember      // memberID -> member
 	assignments map[string]*PartitionAssignment // groupID -> assignment
 
-	// Sticky assignment cache for maintaining previous assignments
+	// Sticky assignment cache for maintaining previous assignments.
+	// Guarded by prevMu (a leaf lock — never acquire c.mu or group.mu while
+	// holding it) because it is read/written from rebalance paths that hold
+	// only group.mu as well as from persistence paths that hold c.mu.
+	prevMu              sync.Mutex
 	previousAssignments map[string]map[string][]int32 // groupID -> memberID -> partitions
 
 	// Persistence
@@ -142,14 +154,59 @@ func (c *ConsumerGroupCoordinator) Stop() error {
 	return nil
 }
 
-// JoinGroup handles a consumer joining a group
+// JoinGroup handles a consumer joining a group. If another broker is the
+// group's coordinator (leader of its offsets partition), the request is
+// proxied there so the group is managed by exactly one broker regardless of
+// which broker the client connected to.
+//
+// NOTE: group MEMBERSHIP stays in coordinator memory only — clients re-join
+// after a coordinator failover; only committed offsets are replicated.
 func (c *ConsumerGroupCoordinator) JoinGroup(groupID, memberID, clientID, clientHost string, sessionTimeout int32, subscriptions []string) (protocol.ConsumerGroupInterface, error) {
+	proxy, addr, err := c.broker.coordinatorRoute(groupID)
+	if err != nil {
+		return nil, err
+	}
+	if proxy {
+		return c.proxyJoinGroup(addr, groupID, memberID, clientID, clientHost, sessionTimeout, subscriptions)
+	}
 	return c.joinGroupInternal(groupID, memberID, clientID, clientHost, "", sessionTimeout, subscriptions)
 }
 
-// JoinGroupWithStatic handles a consumer joining a group with static membership
+// JoinGroupWithStatic handles a consumer joining a group with static
+// membership. When proxied, the static member ID is not carried over the
+// inter-broker RPC (the gRPC JoinGroup message has no field for it), so a
+// proxied static join degrades to a dynamic join on the coordinator.
 func (c *ConsumerGroupCoordinator) JoinGroupWithStatic(groupID, memberID, clientID, clientHost, staticMemberID string, sessionTimeout int32, subscriptions []string) (protocol.ConsumerGroupInterface, error) {
+	proxy, addr, err := c.broker.coordinatorRoute(groupID)
+	if err != nil {
+		return nil, err
+	}
+	if proxy {
+		return c.proxyJoinGroup(addr, groupID, memberID, clientID, clientHost, sessionTimeout, subscriptions)
+	}
 	return c.joinGroupInternal(groupID, memberID, clientID, clientHost, staticMemberID, sessionTimeout, subscriptions)
+}
+
+// proxyJoinGroup forwards a join to the group's coordinator and adapts the
+// response for the local network layer.
+func (c *ConsumerGroupCoordinator) proxyJoinGroup(grpcAddr, groupID, memberID, clientID, clientHost string, sessionTimeout int32, subscriptions []string) (protocol.ConsumerGroupInterface, error) {
+	resp, err := c.broker.replicationManager.brokerClient.JoinGroupOnBroker(grpcAddr, &gofkav1.JoinGroupRequest{
+		GroupId:        groupID,
+		MemberId:       memberID,
+		ClientId:       clientID,
+		ClientHost:     clientHost,
+		SessionTimeout: sessionTimeout,
+		Subscriptions:  subscriptions,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &proxiedGroupResult{
+		groupID:    resp.GroupId,
+		generation: resp.Generation,
+		leaderID:   resp.LeaderId,
+		memberID:   memberID,
+	}, nil
 }
 
 // joinGroupInternal is the internal implementation for joining a group
@@ -177,6 +234,7 @@ func (c *ConsumerGroupCoordinator) joinGroupInternal(groupID, memberID, clientID
 		// Check if this static member already exists
 		for existingMemberID, existingMember := range c.members {
 			if existingMember.StaticMemberID == staticMemberID && existingMember.GroupID == groupID {
+				group.mu.Lock()
 				// Found existing static member, update it
 				if existingMemberID != memberID {
 					// Remove old member ID
@@ -185,6 +243,7 @@ func (c *ConsumerGroupCoordinator) joinGroupInternal(groupID, memberID, clientID
 				}
 
 				// Update member info but keep the join time
+				existingMember.mu.Lock()
 				existingMember.MemberID = memberID
 				existingMember.ClientID = clientID
 				existingMember.ClientHost = clientHost
@@ -192,6 +251,7 @@ func (c *ConsumerGroupCoordinator) joinGroupInternal(groupID, memberID, clientID
 				existingMember.Subscriptions = subscriptions
 				existingMember.LastHeartbeat = time.Now()
 				existingMember.IsActive = true
+				existingMember.mu.Unlock()
 
 				// Add with new member ID
 				c.members[memberID] = existingMember
@@ -201,6 +261,7 @@ func (c *ConsumerGroupCoordinator) joinGroupInternal(groupID, memberID, clientID
 				if len(group.Members) == 1 {
 					group.LeaderID = memberID
 				}
+				group.mu.Unlock()
 
 				// No rebalancing needed for static member rejoin
 				return group, nil
@@ -225,6 +286,8 @@ func (c *ConsumerGroupCoordinator) joinGroupInternal(groupID, memberID, clientID
 	}
 
 	c.members[memberID] = member
+
+	group.mu.Lock()
 	group.Members[memberID] = member
 
 	// If this is the first member, make them the leader
@@ -236,13 +299,28 @@ func (c *ConsumerGroupCoordinator) joinGroupInternal(groupID, memberID, clientID
 	if group.State == "stable" {
 		group.State = "preparing_rebalance"
 		group.Generation++
+		group.LastRebalance = time.Now()
 	}
+	group.mu.Unlock()
 
 	return group, nil
 }
 
-// LeaveGroup handles a consumer leaving a group
+// LeaveGroup handles a consumer leaving a group, proxying to the group's
+// coordinator when this broker does not own the group.
 func (c *ConsumerGroupCoordinator) LeaveGroup(groupID, memberID string) error {
+	proxy, addr, err := c.broker.coordinatorRoute(groupID)
+	if err != nil {
+		return err
+	}
+	if proxy {
+		return c.broker.replicationManager.brokerClient.LeaveGroupOnBroker(addr, groupID, memberID)
+	}
+	return c.leaveGroupLocal(groupID, memberID)
+}
+
+// leaveGroupLocal removes a member from a group on this broker (no proxying).
+func (c *ConsumerGroupCoordinator) leaveGroupLocal(groupID, memberID string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -251,34 +329,69 @@ func (c *ConsumerGroupCoordinator) LeaveGroup(groupID, memberID string) error {
 		return fmt.Errorf("group %s not found", groupID)
 	}
 
-	// Remove member from group
-	delete(group.Members, memberID)
 	delete(c.members, memberID)
 
-	// If group is empty, remove it
+	group.mu.Lock()
+	defer group.mu.Unlock()
+
+	// Remove member from group
+	delete(group.Members, memberID)
+
+	// If group is empty, remove it (including its sticky cache — the group's
+	// lifetime is over).
 	if len(group.Members) == 0 {
 		delete(c.groups, groupID)
 		delete(c.assignments, groupID)
+		c.prevMu.Lock()
+		delete(c.previousAssignments, groupID)
+		c.prevMu.Unlock()
 		return nil
 	}
 
-	// If the leader left, assign a new leader
+	// If the leader left, assign a new leader (deterministically).
 	if group.LeaderID == memberID {
-		for newLeaderID := range group.Members {
-			group.LeaderID = newLeaderID
-			break
+		memberIDs := make([]string, 0, len(group.Members))
+		for id := range group.Members {
+			memberIDs = append(memberIDs, id)
 		}
+		sort.Strings(memberIDs)
+		group.LeaderID = memberIDs[0]
 	}
 
 	// Trigger rebalancing
 	group.State = "preparing_rebalance"
 	group.Generation++
+	group.LastRebalance = time.Now()
 
 	return nil
 }
 
-// SyncGroup handles partition assignment synchronization
+// SyncGroup handles partition assignment synchronization, proxying to the
+// group's coordinator when this broker does not own the group.
 func (c *ConsumerGroupCoordinator) SyncGroup(groupID, memberID string, generation int32) (protocol.ConsumerGroupInterface, error) {
+	proxy, addr, err := c.broker.coordinatorRoute(groupID)
+	if err != nil {
+		return nil, err
+	}
+	if proxy {
+		resp, err := c.broker.replicationManager.brokerClient.SyncGroupOnBroker(addr, groupID, memberID, generation)
+		if err != nil {
+			return nil, err
+		}
+		return &proxiedGroupResult{
+			groupID:    groupID,
+			generation: resp.Generation,
+			memberID:   memberID,
+			partitions: resp.AssignedPartitions,
+		}, nil
+	}
+	return c.syncGroupLocal(groupID, memberID, generation)
+}
+
+// syncGroupLocal performs assignment synchronization on this broker. The
+// generation check and the rebalance run under one critical section so a
+// concurrent rebalance cannot slip between check and act.
+func (c *ConsumerGroupCoordinator) syncGroupLocal(groupID, memberID string, generation int32) (protocol.ConsumerGroupInterface, error) {
 	c.mu.RLock()
 	group, exists := c.groups[groupID]
 	c.mu.RUnlock()
@@ -287,26 +400,60 @@ func (c *ConsumerGroupCoordinator) SyncGroup(groupID, memberID string, generatio
 		return nil, fmt.Errorf("group %s not found", groupID)
 	}
 
-	group.mu.RLock()
+	group.mu.Lock()
 	if group.Generation != generation {
-		group.mu.RUnlock()
-		return nil, fmt.Errorf("generation mismatch: expected %d, got %d", group.Generation, generation)
+		gen := group.Generation
+		group.mu.Unlock()
+		return nil, fmt.Errorf("generation mismatch: expected %d, got %d", gen, generation)
 	}
-	group.mu.RUnlock()
-
-	// If rebalancing is needed, perform it
 	if group.State != "stable" {
-		if err := c.performRebalancing(group); err != nil {
+		if err := c.rebalanceLocked(group); err != nil {
+			group.mu.Unlock()
 			return nil, fmt.Errorf("failed to perform rebalancing: %w", err)
 		}
 	}
+	gen := group.Generation
+	assignments := make(map[string][]int32, len(group.Assignments))
+	for id, parts := range group.Assignments {
+		assignments[id] = append([]int32(nil), parts...)
+	}
+	group.mu.Unlock()
 
-	// Return the group which contains the assignments
+	// Record the assignment snapshot outside group.mu to keep the lock
+	// order strictly coordinator → group.
+	c.mu.Lock()
+	c.assignments[groupID] = &PartitionAssignment{
+		GroupID:     groupID,
+		Generation:  gen,
+		Assignments: assignments,
+		LastUpdate:  time.Now(),
+	}
+	c.mu.Unlock()
+
 	return group, nil
 }
 
-// Heartbeat handles consumer heartbeats
+// Heartbeat handles consumer heartbeats, proxying to the group's coordinator
+// when this broker does not own the group.
 func (c *ConsumerGroupCoordinator) Heartbeat(groupID, memberID string, generation int32) error {
+	proxy, addr, err := c.broker.coordinatorRoute(groupID)
+	if err != nil {
+		return err
+	}
+	if proxy {
+		return c.broker.replicationManager.brokerClient.HeartbeatOnBroker(addr, groupID, memberID, generation)
+	}
+	return c.heartbeatLocal(groupID, memberID, generation)
+}
+
+// heartbeatLocal records a member heartbeat on this broker (no proxying).
+//
+// Rebalance signaling contract: when the group is not stable, or the member's
+// generation does not match the group's, the returned error text starts with
+// ErrRebalanceInProgress ("rebalance in progress"). Clients use that prefix to
+// trigger an incremental re-join. The member's liveness is still recorded in
+// both cases — a member that is busy re-syncing must not be expelled.
+func (c *ConsumerGroupCoordinator) heartbeatLocal(groupID, memberID string, generation int32) error {
 	c.mu.RLock()
 	group, exists := c.groups[groupID]
 	c.mu.RUnlock()
@@ -316,31 +463,63 @@ func (c *ConsumerGroupCoordinator) Heartbeat(groupID, memberID string, generatio
 	}
 
 	group.mu.RLock()
-	if group.Generation != generation {
-		group.mu.RUnlock()
-		return fmt.Errorf("generation mismatch: expected %d, got %d", group.Generation, generation)
-	}
-
-	member, exists := group.Members[memberID]
+	groupGen := group.Generation
+	state := group.State
+	member, memberExists := group.Members[memberID]
 	group.mu.RUnlock()
 
-	if !exists {
+	if !memberExists {
 		return fmt.Errorf("member %s not found in group %s", memberID, groupID)
 	}
 
+	// Record liveness first: the member is alive even if it must re-sync.
 	member.mu.Lock()
 	member.LastHeartbeat = time.Now()
 	member.IsActive = true
 	member.mu.Unlock()
 
+	if groupGen != generation {
+		return fmt.Errorf("%s: generation mismatch: expected %d, got %d", ErrRebalanceInProgress, groupGen, generation)
+	}
+	if state != "stable" {
+		// Current-generation members must also learn about an in-flight
+		// rebalance so every member re-syncs promptly.
+		return fmt.Errorf("%s: group %s is rebalancing (generation %d)", ErrRebalanceInProgress, groupID, groupGen)
+	}
+
 	return nil
 }
 
-// performRebalancing performs partition assignment for a group
+// performRebalancing performs partition assignment for a group.
 func (c *ConsumerGroupCoordinator) performRebalancing(group *ConsumerGroup) error {
 	group.mu.Lock()
-	defer group.mu.Unlock()
+	err := c.rebalanceLocked(group)
+	gen := group.Generation
+	assignments := make(map[string][]int32, len(group.Assignments))
+	for id, parts := range group.Assignments {
+		assignments[id] = append([]int32(nil), parts...)
+	}
+	group.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
+	c.mu.Lock()
+	c.assignments[group.GroupID] = &PartitionAssignment{
+		GroupID:     group.GroupID,
+		Generation:  gen,
+		Assignments: assignments,
+		LastUpdate:  time.Now(),
+	}
+	c.mu.Unlock()
+
+	return nil
+}
+
+// rebalanceLocked computes and installs new partition assignments. Caller
+// must hold group.mu; this function never takes c.mu (lock order is always
+// coordinator → group).
+func (c *ConsumerGroupCoordinator) rebalanceLocked(group *ConsumerGroup) error {
 	// Get all topics that members are subscribed to
 	topicSet := make(map[string]bool)
 	for _, member := range group.Members {
@@ -370,26 +549,30 @@ func (c *ConsumerGroupCoordinator) performRebalancing(group *ConsumerGroup) erro
 	case "roundrobin":
 		assignments = c.assignPartitionsRoundRobin(group.Members, topicPartitions)
 	case "sticky":
+		// Seed the sticky cache from the group's CURRENT assignments — they
+		// are authoritative (they survive coordinator restarts via the
+		// persisted group state) whereas the cache may be empty or stale.
+		c.seedPreviousAssignments(group)
 		assignments = c.assignPartitionsSticky(group.Members, topicPartitions)
 	default:
 		assignments = c.assignPartitionsRange(group.Members, topicPartitions)
 	}
 
-	// Update group assignments
 	group.Assignments = assignments
 	group.State = "stable"
-
-	// Update coordinator assignments
-	c.mu.Lock()
-	c.assignments[group.GroupID] = &PartitionAssignment{
-		GroupID:     group.GroupID,
-		Generation:  group.Generation,
-		Assignments: assignments,
-		LastUpdate:  time.Now(),
-	}
-	c.mu.Unlock()
-
+	group.LastRebalance = time.Now()
 	return nil
+}
+
+// sortedTopics returns topic names in deterministic order so assignments do
+// not jitter across rebalances due to map iteration order.
+func sortedTopics(topicPartitions map[string][]int32) []string {
+	topics := make([]string, 0, len(topicPartitions))
+	for topic := range topicPartitions {
+		topics = append(topics, topic)
+	}
+	sort.Strings(topics)
+	return topics
 }
 
 // assignPartitionsRange assigns partitions using range-based strategy
@@ -405,10 +588,11 @@ func (c *ConsumerGroupCoordinator) assignPartitionsRange(members map[string]*Con
 		return assignments
 	}
 
-	// Sort member IDs for consistent assignment
-	// In a real implementation, you'd want a more sophisticated sorting
+	// Deterministic order: same members + same partitions => same assignment.
+	sort.Strings(memberIDs)
 
-	for _, partitions := range topicPartitions {
+	for _, topic := range sortedTopics(topicPartitions) {
+		partitions := topicPartitions[topic]
 		partitionsPerMember := len(partitions) / len(memberIDs)
 		extraPartitions := len(partitions) % len(memberIDs)
 
@@ -443,9 +627,11 @@ func (c *ConsumerGroupCoordinator) assignPartitionsRoundRobin(members map[string
 		return assignments
 	}
 
+	sort.Strings(memberIDs)
+
 	memberIndex := 0
-	for _, partitions := range topicPartitions {
-		for _, partitionID := range partitions {
+	for _, topic := range sortedTopics(topicPartitions) {
+		for _, partitionID := range topicPartitions[topic] {
 			memberID := memberIDs[memberIndex%len(memberIDs)]
 			assignments[memberID] = append(assignments[memberID], partitionID)
 			memberIndex++
@@ -455,23 +641,54 @@ func (c *ConsumerGroupCoordinator) assignPartitionsRoundRobin(members map[string
 	return assignments
 }
 
-// assignPartitionsSticky assigns partitions using sticky strategy (maintains previous assignments when possible)
+// seedPreviousAssignments copies the group's current (authoritative)
+// assignments into the sticky cache so a subsequent sticky rebalance retains
+// them even if the in-memory cache was lost (e.g. coordinator restart).
+// Caller must hold group.mu; only the leaf prevMu is taken here.
+func (c *ConsumerGroupCoordinator) seedPreviousAssignments(group *ConsumerGroup) {
+	if len(group.Assignments) == 0 {
+		return
+	}
+	seed := make(map[string][]int32, len(group.Assignments))
+	for memberID, parts := range group.Assignments {
+		seed[memberID] = append([]int32(nil), parts...)
+	}
+	c.prevMu.Lock()
+	c.previousAssignments[group.GroupID] = seed
+	c.prevMu.Unlock()
+}
+
+// assignPartitionsSticky is the cooperative assignor: each surviving member
+// keeps as many of its previous partitions as possible, unowned partitions go
+// to the least-loaded members, and a final balancing pass guarantees that
+// member partition counts differ by at most 1 — stealing from the most-loaded
+// members and preferring to move partitions that were NOT in the rich
+// member's previous set (so sticky-retained partitions stay put).
+// All iteration orders are sorted, so the result is deterministic.
 func (c *ConsumerGroupCoordinator) assignPartitionsSticky(members map[string]*ConsumerMember, topicPartitions map[string][]int32) map[string][]int32 {
 	assignments := make(map[string][]int32)
 
-	// Initialize empty assignments for all members
+	memberIDs := make([]string, 0, len(members))
 	for memberID := range members {
+		memberIDs = append(memberIDs, memberID)
 		assignments[memberID] = make([]int32, 0)
 	}
+	sort.Strings(memberIDs)
 
-	// Collect all partitions
+	// Collect all partitions in deterministic (sorted-topic, then sorted-ID)
+	// order.
 	allPartitions := make([]int32, 0)
-	for _, partitions := range topicPartitions {
-		allPartitions = append(allPartitions, partitions...)
+	for _, topic := range sortedTopics(topicPartitions) {
+		allPartitions = append(allPartitions, topicPartitions[topic]...)
 	}
+	sort.Slice(allPartitions, func(i, j int) bool { return allPartitions[i] < allPartitions[j] })
 
 	if len(allPartitions) == 0 || len(members) == 0 {
 		return assignments
+	}
+	partitionExists := make(map[int32]bool, len(allPartitions))
+	for _, p := range allPartitions {
+		partitionExists[p] = true
 	}
 
 	// Get the group ID from any member (they should all be in the same group)
@@ -481,87 +698,104 @@ func (c *ConsumerGroupCoordinator) assignPartitionsSticky(members map[string]*Co
 		break
 	}
 
-	// Get previous assignments for this group
-	previousGroupAssignments, hasPrevious := c.previousAssignments[groupID]
-	if !hasPrevious {
-		previousGroupAssignments = make(map[string][]int32)
+	// Snapshot previous assignments for this group (per-member sets).
+	prevSets := make(map[string]map[int32]bool, len(members))
+	c.prevMu.Lock()
+	for memberID, prevPartitions := range c.previousAssignments[groupID] {
+		set := make(map[int32]bool, len(prevPartitions))
+		for _, p := range prevPartitions {
+			set[p] = true
+		}
+		prevSets[memberID] = set
 	}
+	c.prevMu.Unlock()
 
-	// Track which partitions have been assigned
-	assignedPartitions := make(map[int32]bool)
-	unassignedPartitions := make([]int32, 0)
-
-	// First pass: Keep previous assignments if the member is still active
-	for memberID, prevPartitions := range previousGroupAssignments {
-		if _, stillActive := members[memberID]; stillActive {
-			// Member is still active, try to keep their partitions
-			keptPartitions := make([]int32, 0)
-			for _, partition := range prevPartitions {
-				// Check if partition still exists
-				partitionExists := false
-				for _, p := range allPartitions {
-					if p == partition {
-						partitionExists = true
-						break
-					}
-				}
-
-				if partitionExists && !assignedPartitions[partition] {
-					keptPartitions = append(keptPartitions, partition)
-					assignedPartitions[partition] = true
-				}
-			}
-			assignments[memberID] = keptPartitions
+	// First pass: surviving members keep the partitions they already own
+	// (deterministically: walk members and partitions in sorted order).
+	taken := make(map[int32]bool, len(allPartitions))
+	for _, memberID := range memberIDs {
+		prev := prevSets[memberID]
+		if len(prev) == 0 {
+			continue
 		}
-	}
-
-	// Collect unassigned partitions
-	for _, partition := range allPartitions {
-		if !assignedPartitions[partition] {
-			unassignedPartitions = append(unassignedPartitions, partition)
-		}
-	}
-
-	// Second pass: Distribute unassigned partitions evenly
-	if len(unassignedPartitions) > 0 {
-		// Calculate target partition count per member
-		targetPerMember := len(allPartitions) / len(members)
-		extraPartitions := len(allPartitions) % len(members)
-
-		// Sort members by current assignment size for fair distribution
-		membersBySize := make([]string, 0, len(members))
-		for memberID := range members {
-			membersBySize = append(membersBySize, memberID)
-		}
-
-		// Simple sort by current assignment size (ascending)
-		for i := 0; i < len(membersBySize)-1; i++ {
-			for j := i + 1; j < len(membersBySize); j++ {
-				if len(assignments[membersBySize[i]]) > len(assignments[membersBySize[j]]) {
-					membersBySize[i], membersBySize[j] = membersBySize[j], membersBySize[i]
-				}
-			}
-		}
-
-		// Assign unassigned partitions to members with fewer partitions
-		partitionIdx := 0
-		for _, memberID := range membersBySize {
-			target := targetPerMember
-			if extraPartitions > 0 {
-				target++
-				extraPartitions--
-			}
-
-			// Assign partitions until member reaches target
-			for len(assignments[memberID]) < target && partitionIdx < len(unassignedPartitions) {
-				assignments[memberID] = append(assignments[memberID], unassignedPartitions[partitionIdx])
-				partitionIdx++
+		for _, p := range allPartitions {
+			if prev[p] && partitionExists[p] && !taken[p] {
+				assignments[memberID] = append(assignments[memberID], p)
+				taken[p] = true
 			}
 		}
 	}
 
-	// Update previous assignments cache for next rebalance
-	c.previousAssignments[groupID] = assignments
+	// Second pass: hand each unowned partition to the currently least-loaded
+	// member (ties broken by member ID).
+	leastLoaded := func() string {
+		best := memberIDs[0]
+		for _, id := range memberIDs[1:] {
+			if len(assignments[id]) < len(assignments[best]) {
+				best = id
+			}
+		}
+		return best
+	}
+	for _, p := range allPartitions {
+		if !taken[p] {
+			id := leastLoaded()
+			assignments[id] = append(assignments[id], p)
+			taken[p] = true
+		}
+	}
+
+	// Third pass: enforce balance (max-min ≤ 1) by stealing from the most
+	// loaded member, preferring partitions outside its previous set.
+	mostLoaded := func() string {
+		best := memberIDs[0]
+		for _, id := range memberIDs[1:] {
+			if len(assignments[id]) > len(assignments[best]) {
+				best = id
+			}
+		}
+		return best
+	}
+	for {
+		rich, poor := mostLoaded(), leastLoaded()
+		if len(assignments[rich])-len(assignments[poor]) <= 1 {
+			break
+		}
+		// Pick the partition to move: prefer ones NOT previously owned by the
+		// rich member; deterministic — highest partition ID among candidates.
+		richParts := assignments[rich]
+		sort.Slice(richParts, func(i, j int) bool { return richParts[i] < richParts[j] })
+		moveIdx := -1
+		for i := len(richParts) - 1; i >= 0; i-- {
+			if !prevSets[rich][richParts[i]] {
+				moveIdx = i
+				break
+			}
+		}
+		if moveIdx == -1 {
+			moveIdx = len(richParts) - 1 // all were previously owned; move the last
+		}
+		moved := richParts[moveIdx]
+		assignments[rich] = append(richParts[:moveIdx], richParts[moveIdx+1:]...)
+		assignments[poor] = append(assignments[poor], moved)
+	}
+
+	// Sort every member's partition list for deterministic output.
+	for _, memberID := range memberIDs {
+		parts := assignments[memberID]
+		sort.Slice(parts, func(i, j int) bool { return parts[i] < parts[j] })
+		assignments[memberID] = parts
+	}
+
+	// Update previous assignments cache for next rebalance (deep copy so
+	// later mutations of the returned map cannot corrupt the cache).
+	cached := make(map[string][]int32, len(assignments))
+	for memberID, parts := range assignments {
+		cached[memberID] = append([]int32(nil), parts...)
+	}
+	c.prevMu.Lock()
+	c.previousAssignments[groupID] = cached
+	c.prevMu.Unlock()
 
 	return assignments
 }
@@ -598,8 +832,10 @@ func (c *ConsumerGroupCoordinator) checkMemberHealth() {
 		member.mu.RUnlock()
 
 		if now.Sub(lastHeartbeat) > sessionTimeout {
-			// Member is inactive, remove it
-			c.LeaveGroup(member.GroupID, member.MemberID)
+			// Member is inactive, remove it. Expiry is strictly a local
+			// concern (members only live on their coordinator), so bypass
+			// coordinator routing.
+			c.leaveGroupLocal(member.GroupID, member.MemberID)
 		}
 	}
 }
@@ -635,10 +871,14 @@ func (c *ConsumerGroupCoordinator) checkRebalancingState() {
 		group.mu.RUnlock()
 
 		if state == "preparing_rebalance" && time.Since(lastRebalance) > c.rebalanceTimeout {
-			// Rebalancing timeout, complete it
-			group.mu.Lock()
-			group.State = "stable"
-			group.mu.Unlock()
+			// Rebalance window expired without every member syncing —
+			// compute assignments with the members we have rather than
+			// silently flipping back to stable with stale assignments.
+			if err := c.performRebalancing(group); err != nil {
+				logger.Warn("Timed-out rebalance failed",
+					zap.String("group", group.GroupID),
+					zap.Error(err))
+			}
 		}
 	}
 }
@@ -897,7 +1137,9 @@ func (c *ConsumerGroupCoordinator) persistGroup(group *ConsumerGroup) error {
 
 // persistPreviousAssignments saves the previous assignments cache to disk
 func (c *ConsumerGroupCoordinator) persistPreviousAssignments() error {
+	c.prevMu.Lock()
 	data, err := json.MarshalIndent(c.previousAssignments, "", "  ")
+	c.prevMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("failed to marshal previous assignments: %w", err)
 	}
@@ -924,9 +1166,11 @@ func (c *ConsumerGroupCoordinator) loadState() error {
 	// Load previous assignments first
 	assignmentsFile := filepath.Join(c.stateDir, "previous_assignments.json")
 	if data, err := os.ReadFile(assignmentsFile); err == nil {
+		c.prevMu.Lock()
 		if err := json.Unmarshal(data, &c.previousAssignments); err != nil {
 			logger.Debug("Failed to unmarshal previous assignments", zap.Error(err))
 		}
+		c.prevMu.Unlock()
 	}
 
 	// Load each group

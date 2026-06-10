@@ -7,16 +7,11 @@ A distributed message broker in Go, inspired by Kafka but simpler to run.
 │                           GOFKA CLUSTER                              │
 │                                                                      │
 │   ┌─────────────┐     ┌─────────────┐     ┌─────────────┐           │
-│   │ Controller  │◄───►│ Controller  │◄───►│ Controller  │           │
-│   │   (Raft)    │     │   (Raft)    │     │   (Raft)    │           │
-│   └──────┬──────┘     └──────┬──────┘     └──────┬──────┘           │
-│          │                   │                   │                   │
-│          └───────────────────┼───────────────────┘                   │
-│                              │ metadata                              │
-│          ┌───────────────────┼───────────────────┐                   │
-│          ▼                   ▼                   ▼                   │
-│   ┌─────────────┐     ┌─────────────┐     ┌─────────────┐           │
 │   │   Broker    │     │   Broker    │     │   Broker    │           │
+│   │ ┌─────────┐ │     │ ┌─────────┐ │     │ ┌─────────┐ │           │
+│   │ │ Raft    │◄┼────►│ │ Raft    │◄┼────►│ │ Raft    │ │           │
+│   │ │(metadata│ │     │ │(metadata│ │     │ │(metadata│ │           │
+│   │ └─────────┘ │     │ └─────────┘ │     │ └─────────┘ │           │
 │   │  [P1,P3]    │◄───►│  [P2,P1]    │◄───►│  [P3,P2]    │           │
 │   └─────────────┘     └─────────────┘     └─────────────┘           │
 │          ▲                   ▲                   ▲                   │
@@ -28,27 +23,84 @@ A distributed message broker in Go, inspired by Kafka but simpler to run.
                         └─────────────┘     └─────────────┘
 ```
 
+Every broker embeds the Raft-based controller — there is a single binary,
+`gofka-broker`. The Raft leader acts as the cluster controller.
+
 ## What it does
 
-- **No ZooKeeper** - Uses built-in Raft for metadata (like Kafka KRaft)
-- **Message replication** - Configurable ISR for durability
-- **Consumer groups** - Automatic partition assignment
-- **Compression** - gzip, snappy, lz4
-- **Monitoring** - Prometheus metrics + health checks
+- **No ZooKeeper** - Uses built-in Raft for metadata (like Kafka KRaft); data replication is fetch-based between brokers, Raft carries metadata only
+- **Crash-safe storage** - Recovery scan on startup truncates torn writes, rebuilds indexes, and resumes offsets; configurable fsync policy; size/time-based retention or per-key log compaction (keyed records, tombstones), per-topic config (`retention.ms`, `cleanup.policy`, `segment.bytes`, ...)
+- **Real replication semantics** - Per-replica progress tracking, high-watermark = min(ISR log end offsets) with crash-safe HW checkpoints, `acks=all` blocks until the ISR has the record, leader-epoch fencing of stale leaders, precise epoch-based divergence truncation (OffsetForLeaderEpoch), automatic leader re-election when a broker dies
+- **Idempotent producer** - Producer ID + per-partition sequence numbers; retries never duplicate
+- **Consumer groups** - Cooperative sticky rebalancing (survivors keep their partitions; movement-minimal, balance within 1), replicated committed offsets in an internal compacted topic, coordinator routing via FindCoordinator with transparent proxying, static membership, heartbeat-based eviction; consumers only ever read committed (below-HW) records
+- **Security** - TLS (client + inter-broker gRPC, optional mTLS), SASL/PLAIN and SCRAM-SHA-256 authentication with per-user ACLs (`produce`/`consume`/`admin` per topic pattern), per-principal produce/fetch byte-rate quotas
+- **Monitoring** - Prometheus metrics (consumer lag, under-replicated partitions, high-watermarks, Raft state) + liveness/readiness checks with real disk usage
 
 ## Quick Start
 
+### Single node
+
 ```bash
-# Build
+# Build (produces build/gofka-broker; override the version with VERSION=x.y.z)
 git clone https://github.com/prashanth8983/gofka.git
 cd gofka && make build
 
-# Start controller
-./gofka-controller --node.id=c1 --raft.addr=:19093 --bootstrap
+./build/gofka-broker --version
+# gofka-broker 1.0.0-rc1
 
-# Start broker
-./gofka-broker --node.id=b1 --addr=:9092 --log.dir=/tmp/gofka --peers=localhost:19093
+# Start a single-node cluster (the broker embeds the controller)
+./build/gofka-broker --node.id=b1 --addr=:9092 --log.dir=/tmp/gofka/logs --raft.dir=/tmp/gofka/raft --bootstrap
 ```
+
+Then produce and consume:
+
+```bash
+go run ./examples/simple-producer -broker localhost:9092 -topic orders -message 'hello'
+go run ./examples/simple-consumer -broker localhost:9092 -topic orders -group demo
+```
+
+### Three nodes (Docker Compose)
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d --build
+go run ./examples/simple-producer -broker localhost:9092 -topic orders -message 'hello'
+```
+
+See [deploy/README.md](deploy/README.md) for the cluster layout, smoke tests
+and a failover demo.
+
+### Three nodes (manually, one host)
+
+The first broker bootstraps; the others join via the first broker's **Raft**
+address (`--peers` takes Raft addresses):
+
+```bash
+./build/gofka-broker --node.id=b1 --addr=127.0.0.1:9092 --raft.addr=127.0.0.1:19092 \
+    --log.dir=/tmp/gofka/b1/logs --raft.dir=/tmp/gofka/b1/raft --bootstrap
+./build/gofka-broker --node.id=b2 --addr=127.0.0.1:9093 --raft.addr=127.0.0.1:19093 \
+    --log.dir=/tmp/gofka/b2/logs --raft.dir=/tmp/gofka/b2/raft --peers=127.0.0.1:19092
+./build/gofka-broker --node.id=b3 --addr=127.0.0.1:9094 --raft.addr=127.0.0.1:19094 \
+    --log.dir=/tmp/gofka/b3/logs --raft.dir=/tmp/gofka/b3/raft --peers=127.0.0.1:19092
+```
+
+### Admin
+
+Topic deletion and partition reassignment are routed through the controller
+(Raft leader) so every broker observes the same metadata change; sending the
+request to any broker works.
+
+- **DeleteTopic** — removes the topic from cluster metadata and deletes the
+  serving broker's partition logs from disk. Deleting a non-existent topic is
+  a no-op, and the internal offsets topic cannot be deleted. Other brokers
+  clean their local logs up lazily. Committed consumer offsets for the topic
+  are left in the (compacted) internal offsets topic.
+  From Go: `client.NewClusterClient(addr, timeout).DeleteTopic("orders")`.
+- **ReassignPartition** (gRPC) — replaces a partition's replica set. The
+  current leader is kept if it remains a member; otherwise the first new
+  replica takes over with a bumped leader epoch (fencing the old leader), and
+  the ISR is intersected with the new replica set. New followers catch up via
+  the normal replication loop. Note: replicas removed from the set keep their
+  on-disk logs until cleaned up manually.
 
 ## Python Client
 
@@ -90,13 +142,18 @@ Producer                          Broker                         Consumer
 ```
 gofka/
 ├── cmd/
-│   ├── gofka-broker/      # Message storage & serving
-│   └── gofka-controller/  # Cluster metadata (Raft)
+│   ├── gofka-broker/      # The broker binary (embeds the Raft controller)
+│   └── gofka-passwd/      # Generates --sasl.users file entries
 ├── pkg/
-│   ├── broker/            # Core broker logic
+│   ├── broker/            # Core broker logic, replication, coordinator
+│   ├── client/            # Go client (producer, consumer, admin)
 │   ├── kraft/             # Raft consensus
-│   ├── log/               # Segment storage
-│   └── network/           # Wire protocol
+│   ├── log/               # Segment storage, compaction, recovery
+│   ├── network/           # Wire protocol server
+│   └── security/          # TLS, SASL (PLAIN / SCRAM-SHA-256), ACLs
+├── test/
+│   └── integration/       # Multi-broker in-process integration tests
+├── deploy/                # Docker Compose cluster
 └── examples/
     ├── simple-producer/
     └── simple-consumer/
@@ -104,19 +161,166 @@ gofka/
 
 ## Config
 
-| Flag | What it does |
-|------|--------------|
-| `--node.id` | Unique node name |
-| `--addr` | Client listen address |
-| `--log.dir` | Where messages are stored |
-| `--min.insync.replicas` | Min replicas for ack |
+| Flag | Default | What it does |
+|------|---------|--------------|
+| `--node.id` | `gofka-1` | Unique node name |
+| `--addr` | `:9092` | Client listen address; the **string is also what gets advertised** in cluster metadata, so use a host clients can resolve (e.g. `127.0.0.1:9092`) |
+| `--log.dir` | `/tmp/gofka/logs` | Where messages are stored |
+| `--raft.addr` | `:19092` | Raft listen address (convention: client port + 10000) |
+| `--raft.dir` | `/tmp/gofka/raft` | Raft state directory |
+| `--peers` | | Comma-separated **Raft** addresses of existing brokers to join through |
+| `--bootstrap` | `false` | Bootstrap a new cluster (first broker only; wipes existing Raft state on start) |
+| `--log.level` | `info` | `debug`, `info`, `warn`, `error` |
+| `--log.encoding` | `console` | `console` or `json` |
+| `--min.insync.replicas` | `1` | Min ISR size for `acks=all` produces |
+| `--default.replication.factor` | `1` | Replication factor for auto-created topics |
+| `--tls.cert` / `--tls.key` | | Enable TLS on client + gRPC listeners |
+| `--tls.ca` | | CA bundle for verifying peers (inter-broker and, with mTLS, clients) |
+| `--tls.client.auth` | `false` | Require client certificates (mTLS) |
+| `--sasl.users` | | Users JSON file; enables SASL (PLAIN/SCRAM-SHA-256) + ACLs |
+| `--quota.produce.bytes` / `--quota.fetch.bytes` | `0` | Per-principal byte-rate quotas per second (0 = unlimited) |
+| `--version` | | Print version and exit |
+
+**Port convention** — only the client port is configured; the rest are derived
+from it:
+
+| Listener | Port | Example (`--addr=:9092`) |
+|----------|------|--------------------------|
+| Client protocol | `--addr` port | 9092 |
+| gRPC (inter-broker, replication, admin) | client + 1000 | 10092 |
+| Metrics / health HTTP | client + 2000 | 11092 |
+| Raft | client + 10000 (`--raft.addr`) | 19092 |
+
+## Security
+
+### TLS
+
+Pass `--tls.cert`/`--tls.key` to enable TLS on the client and gRPC listeners,
+and `--tls.ca` so brokers can verify each other:
+
+```bash
+./build/gofka-broker --node.id=b1 --addr=broker1.example.com:9092 \
+    --tls.cert=/etc/gofka/broker1.pem --tls.key=/etc/gofka/broker1-key.pem \
+    --tls.ca=/etc/gofka/ca.pem ...
+```
+
+Certificate requirements (inter-broker connections do **real hostname
+verification** against `--tls.ca`; there is no `InsecureSkipVerify` escape
+hatch):
+
+- All brokers must share a CA root: every broker's certificate must chain to
+  the bundle in `--tls.ca`, and the same CA bundle is distributed to clients.
+- Each broker certificate must carry **SANs for every name the broker is
+  reached by** — the hosts in `--addr`, `--raft.addr`, anything other brokers
+  use to dial it (gRPC connections reuse the same names with derived ports),
+  and the names clients connect to. Add IP SANs (e.g. `127.0.0.1`) if anyone
+  dials by IP.
+- With `--tls.client.auth` (mTLS), brokers authenticate to each other with
+  their own certificates, so broker certificates need **both** `serverAuth`
+  and `clientAuth` extended key usages.
+
+Go clients build a `*tls.Config` from PEM files with
+`client.TLSFromFiles(caFile, certFile, keyFile)` (cert/key only needed for
+mTLS); the examples expose this as `-tls.ca`, `-tls.cert`, `-tls.key` flags.
+
+### SASL authentication + ACLs
+
+`--sasl.users=/etc/gofka/users.json` enables authentication: every connection
+must complete a `SaslAuthenticate` exchange (PLAIN or SCRAM-SHA-256) before
+any other request is accepted, and each request is checked against the user's
+ACLs (`operation:topic-pattern`; operations are `produce`, `consume`, `admin`;
+patterns support exact names, `prefix*`, and `*`; `*:*` grants everything).
+
+Generate entries with `gofka-passwd` (reads the password from stdin):
+
+```bash
+# PLAIN + SCRAM-SHA-256 credentials with ACLs
+echo -n 's3cret' | go run ./cmd/gofka-passwd -mechanism both -acls 'produce:orders,consume:*' alice
+
+# SCRAM only, custom iteration count
+echo -n 'pw' | go run ./cmd/gofka-passwd -mechanism scram-sha256 -iterations 8192 bob
+```
+
+Paste the printed fragments into one JSON object:
+
+```json
+{
+  "alice": {"password_sha256": "<hex sha-256>", "acls": ["produce:orders", "consume:*"]},
+  "bob": {"scram_sha256": {"salt": "<b64>", "stored_key": "<b64>", "server_key": "<b64>", "iterations": 4096}, "acls": ["consume:*"]},
+  "admin": {"password_sha256": "<hex sha-256>", "acls": ["*:*"]}
+}
+```
+
+A user may carry `password_sha256` (for PLAIN), `scram_sha256` (for
+SCRAM-SHA-256), or both.
+
+**Always combine SASL/PLAIN with TLS** — PLAIN sends the password on the
+wire; without TLS anyone on the path can read it. SCRAM-SHA-256 never
+transmits the password, but TLS is still strongly recommended.
+
+### Go client
+
+```go
+sec := &client.SecurityConfig{
+    Mechanism: "SCRAM-SHA-256", // or "PLAIN", or "" for no auth
+    Username:  "alice",
+    Password:  "s3cret",
+}
+sec.TLS, _ = client.TLSFromFiles("/etc/gofka/ca.pem", "", "")
+
+cc := client.NewClusterClientWithSecurity("broker1.example.com:9092", 30*time.Second, sec)
+defer cc.Close()
+producer := client.NewProducer(cc, &client.ProducerConfig{Acks: -1})
+```
+
+The producer's and consumer's direct partition-leader connections inherit the
+cluster client's security config. The examples accept the same settings as
+flags: `-tls.ca`, `-tls.cert`, `-tls.key`, `-sasl.mechanism`,
+`-sasl.username`, `-sasl.password`.
+
+### Python client
+
+The Python client supports TLS and SASL/**PLAIN only** (no SCRAM), so use it
+**always with TLS**:
+
+```python
+from gofka import Producer
+
+producer = Producer(
+    brokers="broker1.example.com:9092",
+    ca_file="/etc/gofka/ca.pem",   # TLS — required in practice with PLAIN
+    # cert_file=..., key_file=...,  # mTLS
+    username="alice",
+    password="s3cret",
+    sasl_mechanism="PLAIN",
+)
+```
+
+A pre-built `ssl.SSLContext` can be passed as `ssl_context=...` instead of
+the `ca_file`/`cert_file`/`key_file`/`verify_hostname` convenience kwargs.
+
+### Quotas
+
+`--quota.produce.bytes` and `--quota.fetch.bytes` cap each principal's
+produce/fetch byte rate per second (token bucket; `0` disables). The
+principal is the SASL username when authentication is enabled.
 
 ## Monitoring
 
+The metrics/health HTTP server listens on **client port + 2000** (so 11092
+for the default `--addr=:9092`):
+
 ```bash
-curl localhost:8080/metrics  # Prometheus
-curl localhost:8080/health   # Health check
+curl localhost:11092/metrics       # Prometheus
+curl localhost:11092/health        # Overall health (JSON; 503 when unhealthy)
+curl localhost:11092/health/live   # Liveness
+curl localhost:11092/health/ready  # Readiness (503 until healthy)
 ```
+
+Key metrics: `gofka_under_replicated_partition`, `gofka_consumer_lag`,
+`gofka_partition_high_watermark`, `gofka_broker_up`, `gofka_raft_state`. See
+[docs/operations.md](docs/operations.md) for alerting guidance, failover
+timings and backup procedures.
 
 ## vs Kafka
 
@@ -126,6 +330,24 @@ curl localhost:8080/health   # Health check
 | Dependencies | None | ZooKeeper (or KRaft) |
 | Config | Minimal | Lots |
 | Written in | Go | Java |
+
+## Known Limitations & Future Work
+
+- **No transactions / exactly-once consumption** — the producer is idempotent
+  (PID + sequences), but there is no transaction coordinator, so
+  consume-transform-produce pipelines are at-least-once.
+- **Group membership is coordinator-local** — committed offsets are replicated
+  via the internal compacted offsets topic and survive failover; live group
+  membership is rebuilt by clients re-joining after a coordinator change.
+- **Reassignment does not migrate data away** — replicas removed from a
+  partition's set keep their on-disk logs until cleaned up manually.
+- **No rack-aware replica placement** — replicas spread round-robin across
+  brokers without failure-domain awareness.
+- **No Kafka wire-protocol compatibility** — Gofka speaks its own protobuf
+  protocol; existing Kafka clients cannot connect directly.
+- **Offsets-partition cache on re-promotion** — a broker demoted and later
+  re-promoted as coordinator for the same offsets partition serves from its
+  earlier cache without replaying records replicated in between.
 
 ## License
 

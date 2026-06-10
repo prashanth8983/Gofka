@@ -72,23 +72,20 @@ func NewConsensus(nodeID, raftAddr, raftDir string, fsm raft.FSM, cleanup bool) 
 		return nil, fmt.Errorf("failed to create snapshots directory: %w", err)
 	}
 
-	// Create transport with proper bind and advertise addresses
-	// For local development, use "127.0.0.1" + port for binding
+	// Bind and advertise addresses. A bare ":port" keeps the historical
+	// loopback behavior (single-host development). An explicit "host:port"
+	// advertises that host to peers — required for multi-host/container
+	// clusters — while binding all interfaces so the advertised name does
+	// not need to resolve to a local interface address inside containers.
 	var localBindAddr string
 	var advertiseAddr string
 
 	if strings.HasPrefix(raftAddr, ":") {
 		localBindAddr = "127.0.0.1" + raftAddr
 		advertiseAddr = "127.0.0.1" + raftAddr
-	} else if strings.Contains(raftAddr, ":") {
-		parts := strings.Split(raftAddr, ":")
-		if len(parts) == 2 {
-			localBindAddr = "127.0.0.1:" + parts[1]
-			advertiseAddr = "127.0.0.1:" + parts[1]
-		} else {
-			localBindAddr = "127.0.0.1:19092" // fallback
-			advertiseAddr = "127.0.0.1:19092" // fallback
-		}
+	} else if host, port, err := net.SplitHostPort(raftAddr); err == nil && host != "" {
+		localBindAddr = "0.0.0.0:" + port
+		advertiseAddr = net.JoinHostPort(host, port)
 	} else {
 		localBindAddr = "127.0.0.1:19092" // fallback
 		advertiseAddr = "127.0.0.1:19092" // fallback
@@ -490,4 +487,33 @@ func (c *Consensus) GetLeader() raft.ServerAddress {
 // IsLeader returns true if this node is the leader
 func (c *Consensus) IsLeader() bool {
 	return c.raft.State() == raft.Leader
+}
+
+// State returns the Raft state as a string ("Leader", "Follower", ...).
+func (c *Consensus) State() string {
+	return c.raft.State().String()
+}
+
+// Term returns the current Raft term.
+func (c *Consensus) Term() uint64 {
+	return c.raft.CurrentTerm()
+}
+
+// CommitIndex returns the Raft commit index.
+func (c *Consensus) CommitIndex() uint64 {
+	return c.raft.CommitIndex()
+}
+
+// AppliedIndex returns the highest log index applied to the FSM.
+func (c *Consensus) AppliedIndex() uint64 {
+	return c.raft.AppliedIndex()
+}
+
+// PeerCount returns the number of servers in the Raft configuration.
+func (c *Consensus) PeerCount() int {
+	future := c.raft.GetConfiguration()
+	if future.Error() != nil {
+		return 0
+	}
+	return len(future.Configuration().Servers)
 }

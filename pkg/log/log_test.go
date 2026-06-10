@@ -79,22 +79,50 @@ func TestLogBatchRead(t *testing.T) {
 		offsets = append(offsets, offset)
 	}
 
-	// Test batch read
-	readMessages, nextOffset, err := log.ReadBatch(offsets[0], 1000)
+	// Test batch read. ReadBatch returns whole record envelopes (for
+	// replication); decode them to recover the original messages.
+	readEnvelopes, nextOffset, err := log.ReadBatch(offsets[0], 1000)
 	if err != nil {
 		t.Fatalf("Failed to read batch: %v", err)
 	}
 
-	if len(readMessages) != len(messages) {
-		t.Errorf("Expected %d messages, got %d", len(messages), len(readMessages))
+	if len(readEnvelopes) != len(messages) {
+		t.Errorf("Expected %d messages, got %d", len(messages), len(readEnvelopes))
 	}
 
-	for i, msg := range readMessages {
-		if string(msg) != string(messages[i]) {
-			t.Errorf("Expected message %s, got %s", string(messages[i]), string(msg))
+	for i, env := range readEnvelopes {
+		offset, key, value, err := DecodeRecord(env)
+		if err != nil {
+			t.Fatalf("Failed to decode envelope %d: %v", i, err)
+		}
+		if offset != offsets[i] {
+			t.Errorf("Expected embedded offset %d, got %d", offsets[i], offset)
+		}
+		if key != nil {
+			t.Errorf("Expected nil key, got %q", key)
+		}
+		if string(value) != string(messages[i]) {
+			t.Errorf("Expected message %s, got %s", string(messages[i]), string(value))
 		}
 	}
 
+	if nextOffset != offsets[len(offsets)-1]+1 {
+		t.Errorf("Expected next offset %d, got %d", offsets[len(offsets)-1]+1, nextOffset)
+	}
+
+	// ReadValues returns just the values, for consumers.
+	values, nextOffset, err := log.ReadValues(offsets[0], 1000)
+	if err != nil {
+		t.Fatalf("Failed to read values: %v", err)
+	}
+	if len(values) != len(messages) {
+		t.Fatalf("Expected %d values, got %d", len(messages), len(values))
+	}
+	for i, v := range values {
+		if string(v) != string(messages[i]) {
+			t.Errorf("Expected value %s, got %s", string(messages[i]), string(v))
+		}
+	}
 	if nextOffset != offsets[len(offsets)-1]+1 {
 		t.Errorf("Expected next offset %d, got %d", offsets[len(offsets)-1]+1, nextOffset)
 	}
