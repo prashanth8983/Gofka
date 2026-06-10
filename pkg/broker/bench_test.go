@@ -139,3 +139,34 @@ func BenchmarkBrokerProduceParallel(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkBrokerProduceParallelIdempotent is the parallel benchmark with
+// idempotent producers (non-empty producer IDs), exercising the sharded
+// producer-state check/record on every message.
+func BenchmarkBrokerProduceParallelIdempotent(b *testing.B) {
+	br := benchBroker(b, 11030)
+	if err := br.CreateTopic("bench", 8); err != nil {
+		b.Fatal(err)
+	}
+	v := benchPayload(1024)
+	for p := int32(0); p < 8; p++ {
+		if _, err := br.ProduceMessageWithAcksToPartition("bench", p, v, 1, 5000); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.SetBytes(1024)
+	b.ResetTimer()
+	var ctr int64
+	b.RunParallel(func(pb *testing.PB) {
+		id := atomic.AddInt64(&ctr, 1)
+		p := int32(id % 8)
+		pid := "bench-producer-" + itoa(int(id))
+		seq := int64(0)
+		for pb.Next() {
+			if _, err := br.ProduceIdempotent("bench", p, v, 1, 5000, pid, seq); err != nil {
+				b.Fatal(err)
+			}
+			seq++
+		}
+	})
+}

@@ -41,6 +41,11 @@ type LogConfig struct {
 	FlushInterval time.Duration
 	// IndexIntervalBytes is the sparse-index granularity passed to segments.
 	IndexIntervalBytes int64
+	// PreallocateSegments extends the active segment file to
+	// SegmentMaxBytes at creation (sparse), avoiding file-extension
+	// serialization in the filesystem on parallel appends. Padding is
+	// trimmed when the segment rolls or the log closes.
+	PreallocateSegments bool
 	// CleanupPolicy selects how old data is reclaimed: "delete" (default)
 	// removes whole segments via RetentionBytes/RetentionAge; "compact"
 	// keeps only the latest record per key (size/age deletion is disabled).
@@ -71,8 +76,9 @@ func DefaultLogConfig() *LogConfig {
 		RetentionAge:       7 * 24 * time.Hour,
 		FlushEveryMessages: 0,
 		FlushInterval:      100 * time.Millisecond,
-		IndexIntervalBytes: DefaultIndexIntervalBytes,
-		CleanupPolicy:      CleanupPolicyDelete,
+		IndexIntervalBytes:  DefaultIndexIntervalBytes,
+		CleanupPolicy:       CleanupPolicyDelete,
+		PreallocateSegments: true,
 	}
 }
 
@@ -147,6 +153,14 @@ func NewLogWithConfig(dir string, config *LogConfig) (*Log, error) {
 	return l, nil
 }
 
+// activeSegmentConfig is segmentConfig plus preallocation (only the active
+// segment is ever preallocated).
+func (l *Log) activeSegmentConfig(baseOffset int64) *SegmentConfig {
+	cfg := l.segmentConfig(baseOffset)
+	cfg.Preallocate = l.config.PreallocateSegments
+	return cfg
+}
+
 func (l *Log) segmentConfig(baseOffset int64) *SegmentConfig {
 	return &SegmentConfig{
 		BaseOffset:         baseOffset,
@@ -207,8 +221,13 @@ func (l *Log) loadSegments() error {
 
 	if len(l.segments) > 0 {
 		l.activeSegment = l.segments[len(l.segments)-1]
+		if l.config.PreallocateSegments {
+			if err := l.activeSegment.EnsurePreallocated(); err != nil {
+				return err
+			}
+		}
 	} else {
-		segment, err := NewSegment(filepath.Join(l.dir, "00000000000000000000.log"), l.segmentConfig(0))
+		segment, err := NewSegment(filepath.Join(l.dir, "00000000000000000000.log"), l.activeSegmentConfig(0))
 		if err != nil {
 			return fmt.Errorf("failed to create initial segment: %w", err)
 		}
@@ -413,14 +432,19 @@ func (l *Log) shouldRollLocked() bool {
 }
 
 func (l *Log) rollLocked() error {
-	// Make the outgoing segment durable before opening its successor.
+	// Make the outgoing segment durable before opening its successor, and
+	// trim its preallocation padding (it will never be appended to again;
+	// tiering and backups must see only real bytes).
 	if err := l.activeSegment.Sync(); err != nil {
 		return fmt.Errorf("failed to sync segment before roll: %w", err)
+	}
+	if err := l.activeSegment.Trim(); err != nil {
+		return fmt.Errorf("failed to trim segment before roll: %w", err)
 	}
 
 	newBaseOffset := l.activeSegment.NextOffset()
 	path := filepath.Join(l.dir, fmt.Sprintf("%020d.log", newBaseOffset))
-	segment, err := NewSegment(path, l.segmentConfig(newBaseOffset))
+	segment, err := NewSegment(path, l.activeSegmentConfig(newBaseOffset))
 	if err != nil {
 		return fmt.Errorf("failed to create new segment: %w", err)
 	}
@@ -576,7 +600,7 @@ func (l *Log) TruncateTo(offset int64) error {
 	}
 
 	if len(l.segments) == 0 {
-		segment, err := NewSegment(filepath.Join(l.dir, "00000000000000000000.log"), l.segmentConfig(0))
+		segment, err := NewSegment(filepath.Join(l.dir, "00000000000000000000.log"), l.activeSegmentConfig(0))
 		if err != nil {
 			return err
 		}

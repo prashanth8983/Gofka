@@ -136,14 +136,30 @@ func (bc *BrokerClient) client(brokerAddr string) (gofkav1.GofkaServiceClient, e
 	return client, nil
 }
 
-// FetchFromLeader fetches records from a leader broker
+// FetchFromLeader fetches records from a leader broker (no long poll: a
+// caught-up fetch returns immediately empty).
 func (bc *BrokerClient) FetchFromLeader(brokerAddr, topic string, partition int32, fetchOffset, maxBytes int64, replicaID string, leaderEpoch int32) (*gofkav1.ReplicaFetchResponse, error) {
+	return bc.FetchFromLeaderLongPoll(context.Background(), brokerAddr, topic, partition, fetchOffset, maxBytes, replicaID, leaderEpoch, 0)
+}
+
+// FetchFromLeaderLongPoll fetches records from a leader broker, asking it to
+// hold the fetch open up to maxWaitMs when the follower is caught up (0
+// preserves the immediate-return behavior). The RPC deadline is sized to the
+// wait — maxWaitMs plus a 5s network/processing allowance — so a held fetch
+// can never be killed by its own transport timeout. ctx bounds the call's
+// lifetime in addition to the deadline (pass the replica manager's context so
+// shutdown cancels in-flight long polls promptly).
+func (bc *BrokerClient) FetchFromLeaderLongPoll(ctx context.Context, brokerAddr, topic string, partition int32, fetchOffset, maxBytes int64, replicaID string, leaderEpoch, maxWaitMs int32) (*gofkav1.ReplicaFetchResponse, error) {
 	client, err := bc.client(brokerAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to leader: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), bc.timeout)
+	timeout := bc.timeout
+	if maxWaitMs > 0 {
+		timeout = time.Duration(maxWaitMs)*time.Millisecond + 5*time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req := &gofkav1.ReplicaFetchRequest{
@@ -153,6 +169,7 @@ func (bc *BrokerClient) FetchFromLeader(brokerAddr, topic string, partition int3
 		MaxBytes:    maxBytes,
 		ReplicaId:   replicaID,
 		LeaderEpoch: leaderEpoch,
+		MaxWaitMs:   maxWaitMs,
 	}
 
 	resp, err := client.ReplicaFetch(ctx, req)

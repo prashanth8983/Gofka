@@ -43,6 +43,13 @@ type Index struct {
 	file    *os.File
 	entries []indexEntry
 
+	// flushed is how many entries have been written to disk. Appends are
+	// memory-only (the index is derivative — recovery rebuilds it from the
+	// log), and Sync writes the pending tail in one batch, so per-record
+	// appends never extend the index file (file-extending writes serialize
+	// at the filesystem level).
+	flushed int
+
 	// bytesSinceLastEntry accumulates log bytes written since the last index
 	// append; a new entry is written once it crosses intervalBytes.
 	bytesSinceLastEntry int64
@@ -115,6 +122,7 @@ func (i *Index) load() error {
 			filePos:   binary.BigEndian.Uint32(buf[off+4 : off+8]),
 		})
 	}
+	i.flushed = len(i.entries)
 
 	return nil
 }
@@ -126,6 +134,7 @@ func (i *Index) Reset() error {
 	defer i.mu.Unlock()
 
 	i.entries = i.entries[:0]
+	i.flushed = 0
 	i.bytesSinceLastEntry = 0
 	if err := i.file.Truncate(0); err != nil {
 		return fmt.Errorf("failed to reset index: %w", err)
@@ -161,18 +170,30 @@ func (i *Index) MaybeAppend(relOffset uint32, filePos uint32, bytesJustWritten i
 	return i.appendLocked(relOffset, filePos)
 }
 
-// appendLocked appends a single entry to memory and disk. Caller must hold
-// the write lock.
+// appendLocked appends a single entry to memory only; Sync persists pending
+// entries in one batched write. Caller must hold the write lock.
 func (i *Index) appendLocked(relOffset uint32, filePos uint32) error {
-	var buf [indexEntrySize]byte
-	binary.BigEndian.PutUint32(buf[0:4], relOffset)
-	binary.BigEndian.PutUint32(buf[4:8], filePos)
-
-	if _, err := i.file.Write(buf[:]); err != nil {
-		return fmt.Errorf("failed to write index entry: %w", err)
-	}
-
 	i.entries = append(i.entries, indexEntry{relOffset: relOffset, filePos: filePos})
+	return nil
+}
+
+// flushLocked writes entries[flushed:] to disk in one write. Caller must
+// hold the write lock.
+func (i *Index) flushLocked() error {
+	pending := len(i.entries) - i.flushed
+	if pending <= 0 {
+		return nil
+	}
+	buf := make([]byte, pending*indexEntrySize)
+	for k := 0; k < pending; k++ {
+		e := i.entries[i.flushed+k]
+		binary.BigEndian.PutUint32(buf[k*indexEntrySize:], e.relOffset)
+		binary.BigEndian.PutUint32(buf[k*indexEntrySize+4:], e.filePos)
+	}
+	if _, err := i.file.WriteAt(buf, int64(i.flushed)*indexEntrySize); err != nil {
+		return fmt.Errorf("failed to flush index entries: %w", err)
+	}
+	i.flushed = len(i.entries)
 	return nil
 }
 
@@ -244,17 +265,23 @@ func (i *Index) Len() int {
 	return len(i.entries)
 }
 
-// Sync flushes the index file to disk.
+// Sync writes pending entries and flushes the index file to disk.
 func (i *Index) Sync() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if err := i.flushLocked(); err != nil {
+		return err
+	}
 	return i.file.Sync()
 }
 
-// Close closes the index file.
+// Close writes pending entries and closes the index file.
 func (i *Index) Close() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if err := i.flushLocked(); err != nil {
+		return err
+	}
 	return i.file.Close()
 }
 

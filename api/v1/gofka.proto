@@ -205,6 +205,7 @@ message ReplicaFetchRequest {
   int64 max_bytes = 4;
   string replica_id = 5;
   int32 leader_epoch = 6; // epoch the follower believes is current; fenced if stale
+  int32 max_wait_ms = 7;  // long-poll: when caught up, leader holds the fetch up to this long for new data (0 = return immediately)
 }
 
 message ReplicaFetchResponse {

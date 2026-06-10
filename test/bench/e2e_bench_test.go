@@ -155,6 +155,102 @@ func BenchmarkNativeProduceParallel16(b *testing.B) {
 	})
 }
 
+// startDrainer consumes async produce results in the background (bounded by
+// the channel's capacity, like the bridge benchmark's callback counter) so
+// the producing loop never stalls. The returned channel reports the first
+// produce error after close(resCh).
+func startDrainer(resCh <-chan (<-chan client.ProduceResult)) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		var firstErr error
+		for c := range resCh {
+			if r := <-c; r.Err != nil && firstErr == nil {
+				firstErr = r.Err
+			}
+		}
+		done <- firstErr
+	}()
+	return done
+}
+
+// BenchmarkNativeProduceAsync: native client with default async batching
+// (5ms linger, 500-message batches) on ONE partition — b.N ProduceAsync
+// calls with a background drainer bounding the outstanding results, then
+// Flush, like the bridge benchmark.
+func BenchmarkNativeProduceAsync(b *testing.B) {
+	br, addr, _ := benchBroker(b, 11260)
+	if err := br.CreateTopic("bench", 1); err != nil {
+		b.Fatal(err)
+	}
+	cc := client.NewClusterClient(addr, 10*time.Second)
+	defer cc.Close()
+	p := client.NewProducer(cc, &client.ProducerConfig{
+		Acks: 1, Timeout: 10 * time.Second, Retries: 3,
+		BatchLinger: client.DefaultBatchLinger,
+	})
+	defer p.Close()
+
+	v := payload(1024)
+	if r := <-p.ProduceAsync("bench", nil, v); r.Err != nil {
+		b.Fatal(r.Err)
+	}
+	b.SetBytes(1024)
+	b.ResetTimer()
+	resCh := make(chan (<-chan client.ProduceResult), 16384)
+	done := startDrainer(resCh)
+	for i := 0; i < b.N; i++ {
+		resCh <- p.ProduceAsync("bench", nil, v)
+	}
+	close(resCh)
+	if err := p.Flush(60 * time.Second); err != nil {
+		b.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		b.Fatal(err)
+	}
+}
+
+// BenchmarkNativeProduceAsyncParallel16: 16 goroutines feeding the async
+// batcher across 8 partitions (round-robin), each with its own background
+// drainer bounding outstanding results.
+func BenchmarkNativeProduceAsyncParallel16(b *testing.B) {
+	br, addr, _ := benchBroker(b, 11270)
+	if err := br.CreateTopic("bench", 8); err != nil {
+		b.Fatal(err)
+	}
+	cc := client.NewClusterClient(addr, 10*time.Second)
+	defer cc.Close()
+	p := client.NewProducer(cc, &client.ProducerConfig{
+		Acks: 1, Timeout: 10 * time.Second, Retries: 3,
+		BatchLinger: client.DefaultBatchLinger,
+	})
+	defer p.Close()
+
+	v := payload(1024)
+	for i := int32(0); i < 8; i++ {
+		if _, err := p.ProduceToPartition("bench", i, v); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.SetBytes(1024)
+	b.SetParallelism(2) // 2 * GOMAXPROCS(8) = 16 goroutines
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		resCh := make(chan (<-chan client.ProduceResult), 4096)
+		done := startDrainer(resCh)
+		for pb.Next() {
+			resCh <- p.ProduceAsync("bench", nil, v)
+		}
+		close(resCh)
+		if err := <-done; err != nil {
+			b.Fatal(err)
+		}
+	})
+	if err := p.Flush(60 * time.Second); err != nil {
+		b.Fatal(err)
+	}
+}
+
 // BenchmarkNativeConsume: native consumer Poll throughput over 50k
 // pre-loaded 1KB messages (single partition, long-poll disabled by data
 // always being available).

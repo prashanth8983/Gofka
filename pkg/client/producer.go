@@ -42,6 +42,16 @@ type Producer struct {
 	// rrCounter drives round-robin partitioning for keyless messages.
 	rrCounter uint64
 
+	// Batching state (see batcher.go). batchers maps topic-partition to its
+	// lazily created accumulator; each owns one flusher goroutine tracked by
+	// flusherWG. batchLinger == 0 means batching is disabled.
+	batchMu       sync.RWMutex
+	batchers      map[string]*partitionBatcher
+	flusherWG     sync.WaitGroup
+	batchLinger   time.Duration
+	batchMaxMsgs  int
+	batchMaxBytes int
+
 	// Cached metadata
 	topicPartitions map[string]int32 // topic -> partition count
 	metadataAt      map[string]time.Time
@@ -67,7 +77,35 @@ type ProducerConfig struct {
 	// Security configures TLS/SASL for the producer's direct connections to
 	// partition leaders. Nil inherits the ClusterClient's SecurityConfig.
 	Security *SecurityConfig
+
+	// BatchLinger enables client-side async batching: messages submitted via
+	// ProduceAsync (and the synchronous Produce* methods) are accumulated per
+	// (topic, partition) and sent as ONE produce request when the linger
+	// window — started when the first message enters an empty batch — expires,
+	// or earlier when BatchMaxMessages/BatchMaxBytes trips or a synchronous
+	// caller forces an immediate flush.
+	//
+	// Zero disables batching: ProduceAsync degenerates to the synchronous
+	// path and the Produce* methods send directly, exactly as before.
+	// NewProducer's nil-config defaults enable batching with
+	// DefaultBatchLinger (5ms). Negative values are treated as zero.
+	BatchLinger time.Duration
+	// BatchMaxMessages flushes a partition batch as soon as it holds this
+	// many messages, without waiting for the linger to expire. Zero or
+	// negative means DefaultBatchMaxMessages (500).
+	BatchMaxMessages int
+	// BatchMaxBytes flushes a partition batch as soon as its accumulated
+	// value bytes reach this size. Zero or negative means
+	// DefaultBatchMaxBytes (1MB).
+	BatchMaxBytes int
 }
+
+// Default batching parameters (see ProducerConfig.BatchLinger and friends).
+const (
+	DefaultBatchLinger      = 5 * time.Millisecond
+	DefaultBatchMaxMessages = 500
+	DefaultBatchMaxBytes    = 1 << 20 // 1MB
+)
 
 // normalizeCompression maps a ProducerConfig.Compression string to a
 // supported codec name. "" and "none" mean no compression; an unknown
@@ -157,10 +195,23 @@ func NewProducer(clusterClient *ClusterClient, config *ProducerConfig) *Producer
 			Timeout:     30 * time.Second,
 			Retries:     3,
 			Compression: "none",
+			BatchLinger: DefaultBatchLinger,
 		}
 	}
 	if config.MetadataTTL <= 0 {
 		config.MetadataTTL = 5 * time.Minute
+	}
+	batchLinger := config.BatchLinger
+	if batchLinger < 0 {
+		batchLinger = 0 // negative means disabled, same as zero
+	}
+	batchMaxMsgs := config.BatchMaxMessages
+	if batchMaxMsgs <= 0 {
+		batchMaxMsgs = DefaultBatchMaxMessages
+	}
+	batchMaxBytes := config.BatchMaxBytes
+	if batchMaxBytes <= 0 {
+		batchMaxBytes = DefaultBatchMaxBytes
 	}
 	sec := config.Security
 	if sec == nil && clusterClient != nil {
@@ -177,6 +228,10 @@ func NewProducer(clusterClient *ClusterClient, config *ProducerConfig) *Producer
 		producerID:      newProducerID(),
 		sequences:       make(map[string]int64),
 		partLocks:       make(map[string]*sync.Mutex),
+		batchers:        make(map[string]*partitionBatcher),
+		batchLinger:     batchLinger,
+		batchMaxMsgs:    batchMaxMsgs,
+		batchMaxBytes:   batchMaxBytes,
 		topicPartitions: make(map[string]int32),
 		metadataAt:      make(map[string]time.Time),
 		metadataTTL:     config.MetadataTTL,
@@ -188,12 +243,18 @@ func NewProducer(clusterClient *ClusterClient, config *ProducerConfig) *Producer
 	}
 }
 
-// Close closes all producer connections.
+// Close flushes pending batched messages (bounded by 5s), stops the per-
+// partition flusher goroutines, and closes all producer connections. Any
+// message still unsent after the flush window fails with ErrProducerClosed.
 func (p *Producer) Close() error {
+	if p.batchingEnabled() {
+		_ = p.Flush(5 * time.Second) // best effort; leftovers fail below
+	}
+	p.cancel()
+	p.stopBatchers()
+
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	p.cancel()
 	for key, conn := range p.leaderConns {
 		conn.Close()
 		delete(p.leaderConns, key)
@@ -515,6 +576,7 @@ func outOfOrderExpected(err error) (int64, bool) {
 // produceToPartition sends a batch to one partition with retries, backoff,
 // and metadata refresh on leadership errors. The per-partition lock keeps a
 // single request in flight, so the broker sees strictly ordered sequences.
+// Returns the offset of the FIRST message of the batch.
 func (p *Producer) produceToPartition(topic string, partition int32, messages [][]byte) (int64, error) {
 	return p.produceToPartitionOpts(topic, partition, messages, nil)
 }
@@ -525,6 +587,10 @@ func (p *Producer) produceToPartition(topic string, partition int32, messages []
 // resynchronizes the local sequence with the broker's expectation once — a
 // new session (bumped epoch) for a transactional id continues the broker-side
 // sequence numbering of the previous session.
+//
+// Returns the offset of the FIRST message of the request. The broker appends
+// the request's messages in order to one partition and responds with the LAST
+// offset, so message i of the request landed at firstOffset+i.
 func (p *Producer) produceToPartitionOpts(topic string, partition int32, messages [][]byte, opts *produceOpts) (int64, error) {
 	lock := p.partitionLock(topic, partition)
 	lock.Lock()
@@ -578,6 +644,11 @@ func (p *Producer) produceToPartitionOpts(topic string, partition int32, message
 		p.mu.Lock()
 		p.sequences[tp] = baseSequence + int64(len(messages))
 		p.mu.Unlock()
+		// The broker returns the offset of the LAST appended message;
+		// translate to the first so callers can fan out per-message offsets.
+		if n := int64(len(messages)); n > 1 {
+			offset -= n - 1
+		}
 		return offset, nil
 	}
 
@@ -593,12 +664,23 @@ func (p *Producer) Produce(topic string, message []byte) (int64, error) {
 // ProduceWithKey sends a message with an explicit key for partition routing.
 // The key travels with the record (Records encoding) so the broker stores it
 // for log compaction and keyed consumption.
+//
+// When batching is enabled (ProducerConfig.BatchLinger > 0) the message is
+// routed through the per-partition batcher with an immediate-flush hint: the
+// call still blocks until the broker acknowledges the message, and the batch
+// it joins is flushed right away (no linger wait), so single-caller latency
+// is unchanged. Routing sync and async sends through the same batcher keeps
+// per-partition ordering equal to submit order under mixed usage.
 func (p *Producer) ProduceWithKey(topic string, key, value []byte) (int64, error) {
 	numPartitions, err := p.partitionCount(topic)
 	if err != nil {
 		return 0, err
 	}
 	partition := p.partitionFor(key, numPartitions)
+	if p.batchingEnabled() {
+		r := <-p.enqueue(topic, partition, key, value, true)
+		return r.Offset, r.Err
+	}
 	var opts *produceOpts
 	if key != nil {
 		opts = &produceOpts{keys: [][]byte{key}}
@@ -606,18 +688,33 @@ func (p *Producer) ProduceWithKey(topic string, key, value []byte) (int64, error
 	return p.produceToPartitionOpts(topic, partition, [][]byte{value}, opts)
 }
 
-// ProduceToPartition sends a message to an explicit partition.
+// ProduceToPartition sends a message to an explicit partition. With batching
+// enabled it routes through the partition batcher with an immediate-flush
+// hint (see ProduceWithKey); ordering versus async sends is submit order.
 func (p *Producer) ProduceToPartition(topic string, partition int32, value []byte) (int64, error) {
+	if p.batchingEnabled() {
+		r := <-p.enqueue(topic, partition, nil, value, true)
+		return r.Offset, r.Err
+	}
 	return p.produceToPartition(topic, partition, [][]byte{value})
 }
 
 // ProduceBatch sends multiple messages to a topic in a single request.
-// All messages go to one round-robin-selected partition.
+// All messages go to one round-robin-selected partition. Returns the offset
+// of the LAST message of the batch. ProduceBatch always sends directly
+// (it is already a batch), bypassing the linger-based batcher.
 func (p *Producer) ProduceBatch(topic string, messages [][]byte) (int64, error) {
 	numPartitions, err := p.partitionCount(topic)
 	if err != nil {
 		return 0, err
 	}
 	partition := p.partitionFor(nil, numPartitions)
-	return p.produceToPartition(topic, partition, messages)
+	first, err := p.produceToPartition(topic, partition, messages)
+	if err != nil {
+		return 0, err
+	}
+	if n := int64(len(messages)); n > 1 {
+		return first + n - 1, nil
+	}
+	return first, nil
 }

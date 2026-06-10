@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gofkav1 "github.com/prashanth8983/gofka/api/v1"
@@ -29,6 +31,7 @@ import (
 	"github.com/prashanth8983/gofka/pkg/network"
 	"github.com/prashanth8983/gofka/pkg/network/protocol"
 	"github.com/prashanth8983/gofka/pkg/security"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
@@ -44,8 +47,15 @@ type Broker struct {
 	running bool
 
 	// Components
-	logs          map[string]*log.Log
-	server        *network.Server
+	logs map[string]*log.Log
+	// logsSnapshot is a lock-free read-mostly copy of b.logs used by the hot
+	// produce/consume paths so they never touch b.mu. It is rebuilt after
+	// every mutation made through broker.go and refreshed periodically (see
+	// logsSnapshotRefreshLoop) to absorb deletions performed elsewhere
+	// (cleanupDeletedTopics). A stale hit on a just-closed log is self-healed
+	// by the closed-log retry in produceRecordInternal.
+	logsSnapshot atomic.Pointer[map[string]*log.Log]
+	server       *network.Server
 	grpcServer    *grpc.Server
 	consensus     *kraft.Consensus
 	metadataStore *metadata.MetadataStore
@@ -70,6 +80,11 @@ type Broker struct {
 	// is called, because the ReplicaManager's BrokerClient captures it.
 	clientTLS     *tls.Config
 	authenticator *security.Authenticator
+
+	// producedMetrics caches pre-resolved Prometheus series per
+	// topic-partition so the produce hot path does not pay the label
+	// hashing/locking of WithLabelValues on every message.
+	producedMetrics sync.Map // logKey -> *producedSeries
 
 	// Configuration
 	addr                     string
@@ -358,6 +373,10 @@ func (b *Broker) Start(bootstrap bool, peers []string) error {
 	// producer-session expiry.
 	b.startControllerLoops()
 
+	// Keep the lock-free logs snapshot reconciled with the authoritative map
+	// (deletions happen outside the snapshot-maintaining code paths).
+	go b.logsSnapshotRefreshLoop()
+
 	// Start the periodic metrics publisher.
 	b.startMetricsLoop()
 
@@ -644,6 +663,7 @@ func (b *Broker) Stop() error {
 		logs = append(logs, l)
 	}
 	b.logs = make(map[string]*log.Log)
+	b.refreshLogsSnapshotLocked()
 	b.mu.Unlock()
 	for _, l := range logs {
 		if err := l.Close(); err != nil {
@@ -656,7 +676,64 @@ func (b *Broker) Stop() error {
 
 // logKey generates a unique key for the logs map based on topic and partition
 func logKey(topic string, partition int32) string {
-	return fmt.Sprintf("%s-%d", topic, partition)
+	// Equivalent to fmt.Sprintf("%s-%d", topic, partition) but without the
+	// reflection cost — this runs (at least) once per produce and consume.
+	return topic + "-" + strconv.FormatInt(int64(partition), 10)
+}
+
+// refreshLogsSnapshotLocked rebuilds the lock-free read snapshot from the
+// authoritative b.logs map. Caller must hold b.mu (read or write).
+func (b *Broker) refreshLogsSnapshotLocked() {
+	snap := make(map[string]*log.Log, len(b.logs))
+	for k, v := range b.logs {
+		snap[k] = v
+	}
+	b.logsSnapshot.Store(&snap)
+}
+
+// refreshLogsSnapshot rebuilds the lock-free read snapshot under b.mu.
+func (b *Broker) refreshLogsSnapshot() {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	b.refreshLogsSnapshotLocked()
+}
+
+// logsSnapshotRefreshLoop periodically reconciles the lock-free snapshot with
+// the authoritative map, picking up deletions made outside broker.go (the
+// deleted-topic janitor mutates b.logs directly under b.mu).
+func (b *Broker) logsSnapshotRefreshLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-b.ctx.Done():
+			return
+		case <-ticker.C:
+			b.refreshLogsSnapshot()
+		}
+	}
+}
+
+// snapshotLog returns the log for key from the lock-free snapshot, with the
+// legacy topic-only fallback for partition 0. Only positive hits are
+// trusted: a miss returns (nil, false) and callers must consult the
+// authoritative map under b.mu (the snapshot may trail a concurrent create
+// by one atomic store).
+func (b *Broker) snapshotLog(topic, key string, partition int32) (*log.Log, bool) {
+	snapPtr := b.logsSnapshot.Load()
+	if snapPtr == nil {
+		return nil, false
+	}
+	snap := *snapPtr
+	if l, ok := snap[key]; ok {
+		return l, true
+	}
+	if partition == 0 {
+		if l, ok := snap[topic]; ok {
+			return l, true
+		}
+	}
+	return nil, false
 }
 
 func (b *Broker) getOrCreateLog(topic string) (*log.Log, error) {
@@ -666,11 +743,19 @@ func (b *Broker) getOrCreateLog(topic string) (*log.Log, error) {
 func (b *Broker) getOrCreateLogForPartition(topic string, partition int32) (*log.Log, error) {
 	key := logKey(topic, partition)
 
+	// Hot path: lock-free snapshot lookup, no b.mu.
+	if l, ok := b.snapshotLog(topic, key, partition); ok {
+		return l, nil
+	}
+
 	b.mu.RLock()
 	existingLog, ok := b.logs[key]
 	b.mu.RUnlock()
 
 	if ok {
+		// Present in the authoritative map but missing from the snapshot:
+		// refresh so the next lookup takes the lock-free path.
+		b.refreshLogsSnapshot()
 		return existingLog, nil
 	}
 
@@ -690,6 +775,7 @@ func (b *Broker) getOrCreateLogForPartition(topic string, partition int32) (*log
 	}
 
 	b.logs[key] = newLog
+	b.refreshLogsSnapshotLocked()
 	return newLog, nil
 }
 
@@ -745,7 +831,7 @@ func (b *Broker) ProduceMessageToPartition(topic string, partition int32, messag
 	offset, err := b.ProduceMessageWithAcksToPartition(topic, partition, message, b.defaultAcks, b.defaultTimeoutMs)
 	if err == nil {
 		logger.LogProducedMessage(topic, partition, offset, len(message))
-		metrics.RecordProducedMessage(topic, partition, len(message))
+		b.recordProducedMessage(topic, partition, len(message))
 	}
 	return offset, err
 }
@@ -771,7 +857,7 @@ func (b *Broker) ProduceFull(topic string, partition int32, message []byte, acks
 	offset, err := b.ProduceIdempotent(topic, partition, message, acks, timeoutMs, producerID, sequence)
 	if err == nil {
 		logger.LogProducedMessage(topic, partition, offset, len(message))
-		metrics.RecordProducedMessage(topic, partition, len(message))
+		b.recordProducedMessage(topic, partition, len(message))
 	}
 	return offset, err
 }
@@ -826,7 +912,14 @@ func (b *Broker) produceRecordInternal(topic string, partitionID int32, key, mes
 	if codec < int32(log.CodecNone) || codec > int32(log.CodecLZ4) {
 		return 0, fmt.Errorf("invalid compression codec: %d (must be 0-3)", codec)
 	}
-	if maxBytes := b.maxMessageBytesForTopic(topic); len(message) > maxBytes {
+	// Resolve topic metadata ONCE and derive every per-topic config from it
+	// (this path used to call GetTopic up to four times per message).
+	topicMeta, exists := b.metadataStore.GetTopic(topic)
+
+	// Max-message-size check: per-topic override when the topic exists,
+	// broker default otherwise (ConfigInt64 is nil-receiver safe). Checked
+	// before auto-creation so an oversized message never creates a topic.
+	if maxBytes := int(topicMeta.ConfigInt64(metadata.ConfigMaxMessageBytes, int64(b.maxMessageBytes))); len(message) > maxBytes {
 		return 0, fmt.Errorf("message size %d exceeds max message bytes %d", len(message), maxBytes)
 	}
 	if acks != 0 && acks != 1 && acks != -1 {
@@ -834,7 +927,6 @@ func (b *Broker) produceRecordInternal(topic string, partitionID int32, key, mes
 	}
 
 	// Auto-create topic on first produce.
-	topicMeta, exists := b.metadataStore.GetTopic(topic)
 	if !exists {
 		if err := b.CreateTopic(topic, 1); err != nil {
 			return 0, fmt.Errorf("failed to auto-create topic %s: %w", topic, err)
@@ -867,7 +959,8 @@ func (b *Broker) produceRecordInternal(topic string, partitionID int32, key, mes
 			b.replicationManager.Reconcile()
 			isr = b.replicationManager.GetISR(topic, partitionID)
 		}
-		if minISR := b.minInsyncReplicasForTopic(topic); int32(len(isr)) < minISR {
+		minISR := int32(topicMeta.ConfigInt64(metadata.ConfigMinInsyncReplicas, int64(b.minInsyncReplicas)))
+		if int32(len(isr)) < minISR {
 			return 0, fmt.Errorf("not enough in-sync replicas: %d < %d", len(isr), minISR)
 		}
 	}
@@ -896,7 +989,19 @@ func (b *Broker) produceRecordInternal(topic string, partitionID int32, key, mes
 		return 0, fmt.Errorf("failed to get or create log: %w", err)
 	}
 
-	offset, err := plog.AppendKeyedWithAttrs(key, message, log.AttrsWithCodec(0, byte(codec)))
+	attrs := log.AttrsWithCodec(0, byte(codec))
+	offset, err := plog.AppendKeyedWithAttrs(key, message, attrs)
+	if err != nil && isClosedLogErr(err) {
+		// The lock-free snapshot can briefly serve a log that the
+		// deleted-topic janitor closed (it mutates b.logs directly). Refresh
+		// the snapshot, re-resolve the log and retry once.
+		b.refreshLogsSnapshot()
+		plog, err = b.getOrCreateLogForPartition(topic, partitionID)
+		if err != nil {
+			return 0, fmt.Errorf("failed to get or create log: %w", err)
+		}
+		offset, err = plog.AppendKeyedWithAttrs(key, message, attrs)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("failed to append to log: %w", err)
 	}
@@ -928,6 +1033,39 @@ func (b *Broker) produceRecordInternal(topic string, partitionID int32, key, mes
 	}
 
 	return offset, nil
+}
+
+// isClosedLogErr reports whether an append failed because the underlying
+// partition log (or its segment file) was closed — which on this path only
+// happens when the deleted-topic janitor swept the log out from under a
+// stale snapshot read.
+func isClosedLogErr(err error) bool {
+	return errors.Is(err, os.ErrClosed) || strings.Contains(err.Error(), "log is closed")
+}
+
+// producedSeries holds pre-resolved Prometheus series for one
+// topic-partition, so the hot produce path increments counters directly
+// instead of paying WithLabelValues (label hashing + vec locking) per
+// message.
+type producedSeries struct {
+	messages prometheus.Counter
+	size     prometheus.Observer
+}
+
+// recordProducedMessage is a cached-series equivalent of
+// metrics.RecordProducedMessage.
+func (b *Broker) recordProducedMessage(topic string, partition int32, size int) {
+	key := logKey(topic, partition)
+	v, ok := b.producedMetrics.Load(key)
+	if !ok {
+		v, _ = b.producedMetrics.LoadOrStore(key, &producedSeries{
+			messages: metrics.MessagesProduced.WithLabelValues(topic, strconv.Itoa(int(partition))),
+			size:     metrics.MessageSize.WithLabelValues(topic, "produce"),
+		})
+	}
+	s := v.(*producedSeries)
+	s.messages.Inc()
+	s.size.Observe(float64(size))
 }
 
 // decompressValue returns the original value of a stored record: if the
@@ -1498,26 +1636,21 @@ func (b *Broker) Consensus() *kraft.Consensus {
 
 // GetLog returns a log for a specific topic and partition
 func (b *Broker) GetLog(topic string, partition int32) *log.Log {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-
-	key := logKey(topic, partition)
-	if log, ok := b.logs[key]; ok {
-		return log
-	}
-	// Fallback to legacy topic-only key for backwards compatibility
-	if partition == 0 {
-		return b.logs[topic]
-	}
-	return nil
+	return b.getLog(topic, partition)
 }
 
 // getLog is an internal helper method for getting a log without exposing the broker
 func (b *Broker) getLog(topic string, partition int32) *log.Log {
+	key := logKey(topic, partition)
+
+	// Hot path: lock-free snapshot lookup (this runs on every HW advance).
+	if l, ok := b.snapshotLog(topic, key, partition); ok {
+		return l
+	}
+
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
-	key := logKey(topic, partition)
 	if log, ok := b.logs[key]; ok {
 		return log
 	}

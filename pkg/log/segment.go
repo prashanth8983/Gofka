@@ -28,6 +28,9 @@ type Segment struct {
 	size       int64
 	maxSize    int64
 	createdAt  time.Time
+	// preallocate keeps the file extended to maxSize while this segment is
+	// active; logical content ends at size.
+	preallocate bool
 }
 
 // SegmentConfig holds configuration for a segment.
@@ -35,6 +38,12 @@ type SegmentConfig struct {
 	BaseOffset         int64
 	MaxSize            int64
 	IndexIntervalBytes int64
+	// Preallocate extends the file to MaxSize at open so appends never
+	// grow the file. File-size-extending writes serialize at the
+	// filesystem level (measured ~1x parallel scaling on APFS), while
+	// writes into preallocated space scale with cores. Only the active
+	// segment should be preallocated; Trim reclaims the padding on roll.
+	Preallocate bool
 }
 
 // indexPathFor derives the .index path for a .log path.
@@ -76,13 +85,14 @@ func NewSegment(path string, config *SegmentConfig) (*Segment, error) {
 	}
 
 	s := &Segment{
-		file:       file,
-		index:      index,
-		path:       path,
-		baseOffset: config.BaseOffset,
-		nextOffset: config.BaseOffset,
-		maxSize:    config.MaxSize,
-		createdAt:  createdAt,
+		file:        file,
+		index:       index,
+		path:        path,
+		baseOffset:  config.BaseOffset,
+		nextOffset:  config.BaseOffset,
+		maxSize:     config.MaxSize,
+		createdAt:   createdAt,
+		preallocate: config.Preallocate,
 	}
 
 	if err := s.recover(); err != nil {
@@ -118,7 +128,7 @@ func (s *Segment) recover() error {
 		var lenBuf [4]byte
 		if _, rerr := s.file.ReadAt(lenBuf[:], 0); rerr == nil {
 			frameLen := int64(binary.BigEndian.Uint32(lenBuf[:]))
-			if 4+frameLen <= fileSize {
+			if frameLen > 0 && 4+frameLen <= fileSize {
 				return fmt.Errorf("%w: %s contains complete records without the v1 envelope magic; "+
 					"this data predates the keyed-record format and must be migrated or removed",
 					ErrIncompatibleFormat, s.path)
@@ -128,13 +138,18 @@ func (s *Segment) recover() error {
 
 	if validSize < fileSize {
 		// Torn write at the tail (partial length prefix, truncated payload,
-		// or an unrecognizable envelope) — discard it so appends continue
-		// from a clean boundary.
+		// an unrecognizable envelope, or preallocated padding) — discard it
+		// so appends continue from a clean boundary.
 		if err := s.file.Truncate(validSize); err != nil {
 			return fmt.Errorf("failed to truncate corrupt tail: %w", err)
 		}
 		if err := s.file.Sync(); err != nil {
 			return fmt.Errorf("failed to sync after tail truncation: %w", err)
+		}
+	}
+	if s.preallocate {
+		if err := s.EnsurePreallocated(); err != nil {
+			return err
 		}
 	}
 
@@ -180,6 +195,9 @@ func (s *Segment) scanRecords(limit int64, visit func(embOffset int64, filePos i
 			return 0, 0, 0, fmt.Errorf("failed to read record length at %d: %w", pos, err)
 		}
 		msgLen := int64(binary.BigEndian.Uint32(lenBuf[:]))
+		if msgLen == 0 {
+			break // preallocated (zeroed) region — logical end of the log
+		}
 		if pos+4+msgLen > limit {
 			break // torn payload
 		}
@@ -220,13 +238,17 @@ func (s *Segment) indexConsistent(validSize int64) bool {
 	return ok && lastPos < validSize
 }
 
-// Close flushes and closes the segment and its index.
+// Close flushes and closes the segment and its index. Preallocation
+// padding is trimmed so closed segments occupy only their logical size.
 func (s *Segment) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var firstErr error
-	if err := s.file.Sync(); err != nil {
+	if err := s.trimLocked(); err != nil {
+		firstErr = err
+	}
+	if err := s.file.Sync(); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	if err := s.index.Sync(); err != nil && firstErr == nil {
@@ -590,4 +612,46 @@ func (s *Segment) CreatedAt() time.Time {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.createdAt
+}
+
+// EnsurePreallocated extends the file to maxSize (sparse) so subsequent
+// appends write into already-sized space instead of extending the file.
+func (s *Segment) EnsurePreallocated() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.preallocate = true
+	info, err := s.file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat segment for preallocation: %w", err)
+	}
+	if info.Size() >= s.maxSize {
+		return nil
+	}
+	if err := s.file.Truncate(s.maxSize); err != nil {
+		return fmt.Errorf("failed to preallocate segment: %w", err)
+	}
+	return nil
+}
+
+// Trim shrinks the file back to its logical size, reclaiming preallocation
+// padding. Called when a segment stops being the active one.
+func (s *Segment) Trim() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.trimLocked()
+}
+
+func (s *Segment) trimLocked() error {
+	s.preallocate = false
+	info, err := s.file.Stat()
+	if err != nil {
+		return nil // best-effort; closed/deleted files are fine
+	}
+	if info.Size() <= s.size {
+		return nil
+	}
+	if err := s.file.Truncate(s.size); err != nil {
+		return fmt.Errorf("failed to trim segment padding: %w", err)
+	}
+	return nil
 }

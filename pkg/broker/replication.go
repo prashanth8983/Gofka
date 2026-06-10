@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -21,6 +22,19 @@ import (
 // epoch. The string is matched by followers to trigger a metadata refresh.
 const errFencedEpoch = "fenced: stale leader epoch"
 
+const (
+	// leaderMaxFetchWait caps how long the leader holds a long-poll replica
+	// fetch open server-side, whatever the follower asked for.
+	leaderMaxFetchWait = time.Second
+	// followerFetchMaxWaitMs is the long-poll budget a follower sends with
+	// every fetch (Kafka: replica.fetch.wait.max.ms, default 500).
+	followerFetchMaxWaitMs = 500
+	// fetcherBackoffMin/Max bound the follower fetcher's exponential backoff
+	// after a failed fetch round.
+	fetcherBackoffMin = 100 * time.Millisecond
+	fetcherBackoffMax = time.Second
+)
+
 // ReplicaManager manages partition replication for this broker: leader-side
 // progress tracking (per-replica LEO, ISR, high-watermark) and follower-side
 // fetching from partition leaders.
@@ -34,6 +48,10 @@ type ReplicaManager struct {
 	leaders   map[string]*leaderPartition
 	followers map[string]*followerPartition
 
+	// fetcherCount tracks live follower-fetcher goroutines (tests use it to
+	// assert lifecycle correctness).
+	fetcherCount int64
+
 	brokerClient *BrokerClient
 
 	// hwCheckpoint persists each partition's high-watermark across restarts
@@ -43,7 +61,6 @@ type ReplicaManager struct {
 	// replicaLagTime is how long a replica may go without being fully caught
 	// up before it is removed from the ISR (Kafka: replica.lag.time.max.ms).
 	replicaLagTime time.Duration
-	fetchInterval  time.Duration
 	fetchMaxBytes  int64
 }
 
@@ -71,6 +88,11 @@ type leaderPartition struct {
 	replicas  map[string]*replicaProgress // followers only, keyed by broker ID
 	hw        int64
 	waiters   []hwWaiter
+	// dataCh is the long-poll data-arrival broadcast: it is closed and
+	// replaced on every leader append ("broadcast by channel swap"), so a
+	// blocked ReplicaFetch can select on the channel it captured BEFORE
+	// re-checking the LEO and never miss a wakeup.
+	dataCh chan struct{}
 }
 
 // followerPartition is replication state for a partition this broker follows.
@@ -87,6 +109,24 @@ type followerPartition struct {
 	// (or a fetch is fenced) so the check runs once per transition, not on
 	// every fetch tick.
 	truncated bool
+
+	// stop ends this partition's fetcher goroutine; closed exactly once
+	// (guarded by stopping) when the partition is removed or role-flipped.
+	stop     chan struct{}
+	stopping bool
+	// fetcherRunning is true while a fetcher goroutine owns this partition;
+	// the safety-net pass respawns fetchers that died.
+	fetcherRunning bool
+}
+
+// requestStop closes fp.stop exactly once.
+func (fp *followerPartition) requestStop() {
+	fp.mu.Lock()
+	if !fp.stopping {
+		fp.stopping = true
+		close(fp.stop)
+	}
+	fp.mu.Unlock()
 }
 
 // NewReplicaManager creates a new ReplicaManager. broker.clientTLS must
@@ -104,17 +144,18 @@ func NewReplicaManager(broker *Broker) *ReplicaManager {
 		brokerClient:   NewBrokerClient(broker.clientTLS),
 		hwCheckpoint:   loadHWCheckpoint(filepath.Join(broker.logDir, hwCheckpointFilename)),
 		replicaLagTime: 10 * time.Second,
-		fetchInterval:  100 * time.Millisecond,
 		fetchMaxBytes:  1024 * 1024,
 	}
 }
 
-// Start launches the reconcile, follower-fetch, ISR maintenance, and
-// HW-checkpoint flush loops.
+// Start launches the reconcile, fetcher safety-net, ISR maintenance, and
+// HW-checkpoint flush loops. Follower fetching itself runs in one long-poll
+// goroutine per followed partition (spawned by Reconcile); the slow
+// ensureFetchers pass only respawns fetchers that died.
 func (rm *ReplicaManager) Start() error {
 	rm.wg.Add(4)
 	go rm.loop(time.Second, rm.Reconcile)
-	go rm.loop(rm.fetchInterval, rm.fetchFromLeaders)
+	go rm.loop(5*time.Second, rm.ensureFetchers)
 	go rm.loop(2*time.Second, rm.maintainISR)
 	go rm.loop(3*time.Second, rm.flushHWCheckpoint)
 	return nil
@@ -225,6 +266,7 @@ func (rm *ReplicaManager) Reconcile() {
 	}
 	for key := range rm.followers {
 		if r, ok := desired[key]; !ok || r.isLeader {
+			rm.followers[key].requestStop()
 			delete(rm.followers, key)
 		}
 	}
@@ -270,6 +312,7 @@ func (rm *ReplicaManager) reconcileLeaderLocked(key string, p *partitionView) {
 			fp.mu.Lock()
 			initialHW = fp.hw
 			fp.mu.Unlock()
+			fp.requestStop()
 			delete(rm.followers, key)
 		} else if log := rm.broker.getLog(p.topic, p.partition); log != nil {
 			initialHW = log.GetLogEndOffset()
@@ -286,6 +329,7 @@ func (rm *ReplicaManager) reconcileLeaderLocked(key string, p *partitionView) {
 			epoch:     p.epoch,
 			replicas:  make(map[string]*replicaProgress),
 			hw:        initialHW,
+			dataCh:    make(chan struct{}),
 		}
 		rm.leaders[key] = lp
 		logger.Info("Became partition leader",
@@ -355,6 +399,7 @@ func (rm *ReplicaManager) reconcileFollowerLocked(key string, p *partitionView) 
 		fp = &followerPartition{
 			topic:     p.topic,
 			partition: p.partition,
+			stop:      make(chan struct{}),
 		}
 		rm.followers[key] = fp
 		// Make sure the local log exists so fetched records have a home.
@@ -379,6 +424,8 @@ func (rm *ReplicaManager) reconcileFollowerLocked(key string, p *partitionView) 
 	fp.leaderID = p.leader
 	fp.leaderAddr = p.leaderAddr
 	fp.mu.Unlock()
+
+	rm.startFetcher(fp)
 }
 
 // grpcAddrForBroker converts a broker client address (host:port) to its gRPC
@@ -413,7 +460,56 @@ func splitHostPort(addr string) (string, int, bool) {
 // HandleReplicaFetch serves a follower's fetch: it validates the epoch,
 // records the follower's progress (its fetch offset IS its log end offset),
 // recomputes the high-watermark, and returns records from the local log.
+//
+// Long poll: when the follower is exactly caught up (fetchOffset == LEO) and
+// the request carries MaxWaitMs > 0, the leader holds the fetch open until
+// new data is appended or the wait (capped at leaderMaxFetchWait) elapses,
+// then re-runs the full fetch logic. The first pass ALWAYS runs to
+// completion before blocking — recording fetchOffset==LEO is what marks the
+// follower caught up and advances the HW for acks=all producers.
 func (rm *ReplicaManager) HandleReplicaFetch(req *gofkav1.ReplicaFetchRequest) *gofkav1.ReplicaFetchResponse {
+	maxWait := time.Duration(req.MaxWaitMs) * time.Millisecond
+	if maxWait > leaderMaxFetchWait {
+		maxWait = leaderMaxFetchWait
+	}
+	var deadline time.Time
+	if maxWait > 0 {
+		deadline = time.Now().Add(maxWait)
+	}
+
+	for {
+		resp, dataCh := rm.replicaFetchOnce(req)
+		if dataCh == nil || maxWait <= 0 {
+			return resp
+		}
+		// Caught up and the follower asked us to wait: block until new data
+		// arrives (dataCh, captured BEFORE the LEO check, is closed on every
+		// leader append) or the wait budget runs out. No locks are held here.
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return resp
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-dataCh:
+			timer.Stop()
+			// New data (or a wakeup race) — re-run the full fetch logic.
+		case <-timer.C:
+			return resp
+		case <-rm.ctx.Done():
+			timer.Stop()
+			return resp
+		}
+	}
+}
+
+// replicaFetchOnce performs one non-blocking pass of the replica fetch logic.
+// When the follower is exactly caught up (fetchOffset == LEO) it returns the
+// empty response together with the partition's data-arrival channel captured
+// before the LEO was read, so the caller can block on it without missing an
+// append that races this pass. In every other case the returned channel is
+// nil and the response is final.
+func (rm *ReplicaManager) replicaFetchOnce(req *gofkav1.ReplicaFetchRequest) (*gofkav1.ReplicaFetchResponse, chan struct{}) {
 	key := partitionKey(req.Topic, req.Partition)
 
 	rm.mu.RLock()
@@ -424,11 +520,15 @@ func (rm *ReplicaManager) HandleReplicaFetch(req *gofkav1.ReplicaFetchRequest) *
 
 	if !isLeader {
 		resp.Error = fmt.Sprintf("not leader for %s-%d", req.Topic, req.Partition)
-		return resp
+		return resp, nil
 	}
 
+	// Capture the data-arrival channel BEFORE reading the LEO: an append that
+	// lands after the LEO read closes this exact channel, so blocking on it
+	// cannot miss the wakeup.
 	lp.mu.Lock()
 	epoch := lp.epoch
+	dataCh := lp.dataCh
 	lp.mu.Unlock()
 	resp.LeaderEpoch = epoch
 
@@ -436,13 +536,13 @@ func (rm *ReplicaManager) HandleReplicaFetch(req *gofkav1.ReplicaFetchRequest) *
 		// Stale follower (or stale us — either way the follower must refresh
 		// metadata before we accept its fetches into ISR accounting).
 		resp.Error = errFencedEpoch
-		return resp
+		return resp, nil
 	}
 
 	log := rm.broker.getLog(req.Topic, req.Partition)
 	if log == nil {
 		resp.Error = fmt.Sprintf("log not found for %s-%d", req.Topic, req.Partition)
-		return resp
+		return resp, nil
 	}
 	leo := log.GetLogEndOffset()
 	resp.LogEndOffset = leo
@@ -466,8 +566,13 @@ func (rm *ReplicaManager) HandleReplicaFetch(req *gofkav1.ReplicaFetchRequest) *
 	resp.HighWatermark = lp.hw
 	lp.mu.Unlock()
 
-	if req.FetchOffset >= leo {
-		return resp // caught up — nothing to send
+	if req.FetchOffset == leo {
+		return resp, dataCh // caught up — nothing to send; long-pollable
+	}
+	if req.FetchOffset > leo {
+		// Follower is AHEAD of us (divergence): return immediately so it can
+		// truncate — never hold a divergent follower in a long poll.
+		return resp, nil
 	}
 
 	maxBytes := req.MaxBytes
@@ -479,14 +584,14 @@ func (rm *ReplicaManager) HandleReplicaFetch(req *gofkav1.ReplicaFetchRequest) *
 	envelopes, _, err := log.ReadBatch(req.FetchOffset, maxBytes)
 	if err != nil {
 		resp.Error = fmt.Sprintf("failed to read batch: %v", err)
-		return resp
+		return resp, nil
 	}
 	records := make([]*gofkav1.LogRecord, 0, len(envelopes))
 	for _, env := range envelopes {
 		recOffset, _, _, derr := logpkg.DecodeRecord(env)
 		if derr != nil {
 			resp.Error = fmt.Sprintf("corrupt record at or after offset %d: %v", req.FetchOffset, derr)
-			return resp
+			return resp, nil
 		}
 		records = append(records, &gofkav1.LogRecord{
 			Offset: recOffset,
@@ -494,7 +599,7 @@ func (rm *ReplicaManager) HandleReplicaFetch(req *gofkav1.ReplicaFetchRequest) *
 		})
 	}
 	resp.Records = records
-	return resp
+	return resp, nil
 }
 
 // OnLeaderAppend must be called after the leader appends to a partition log;
@@ -506,6 +611,13 @@ func (rm *ReplicaManager) OnLeaderAppend(topic string, partition int32) {
 	lp, ok := rm.leaders[key]
 	rm.mu.RUnlock()
 	if ok {
+		// Broadcast data arrival to long-polling replica fetches: close the
+		// current channel and install a fresh one (channel-swap broadcast).
+		lp.mu.Lock()
+		close(lp.dataCh)
+		lp.dataCh = make(chan struct{})
+		lp.mu.Unlock()
+
 		rm.advanceHighWatermark(lp)
 	}
 }
@@ -757,7 +869,27 @@ func (rm *ReplicaManager) LeaderStatuses() []*gofkav1.PartitionStatus {
 // Follower side
 // ---------------------------------------------------------------------------
 
-func (rm *ReplicaManager) fetchFromLeaders() {
+// startFetcher spawns the long-poll fetcher goroutine for a followed
+// partition if one is not already running (and the partition has not been
+// stopped). Safe to call repeatedly; Reconcile calls it on every pass and
+// ensureFetchers uses it as the safety net for fetchers that died.
+func (rm *ReplicaManager) startFetcher(fp *followerPartition) {
+	fp.mu.Lock()
+	if fp.fetcherRunning || fp.stopping {
+		fp.mu.Unlock()
+		return
+	}
+	fp.fetcherRunning = true
+	fp.mu.Unlock()
+
+	atomic.AddInt64(&rm.fetcherCount, 1)
+	rm.wg.Add(1)
+	go rm.followerFetchLoop(fp)
+}
+
+// ensureFetchers is the slow safety-net pass: it respawns the fetcher for
+// any followed partition whose goroutine died.
+func (rm *ReplicaManager) ensureFetchers() {
 	rm.mu.RLock()
 	followers := make([]*followerPartition, 0, len(rm.followers))
 	for _, fp := range rm.followers {
@@ -766,15 +898,70 @@ func (rm *ReplicaManager) fetchFromLeaders() {
 	rm.mu.RUnlock()
 
 	for _, fp := range followers {
-		rm.fetchOnce(fp)
+		rm.startFetcher(fp)
+	}
+}
+
+// activeFetchers reports the number of live follower-fetcher goroutines.
+func (rm *ReplicaManager) activeFetchers() int64 {
+	return atomic.LoadInt64(&rm.fetcherCount)
+}
+
+// followerFetchLoop continuously long-polls the leader for one followed
+// partition. The leader holds each fetch open (up to followerFetchMaxWaitMs)
+// until data arrives, so this loop spins on RPCs paced by the long poll, not
+// by a ticker: data is replicated within a network round trip of the leader
+// append. Failed rounds back off exponentially (100ms → 1s). The loop exits
+// when the partition is removed/role-flipped (fp.stop) or the manager stops.
+func (rm *ReplicaManager) followerFetchLoop(fp *followerPartition) {
+	defer rm.wg.Done()
+	defer func() {
+		fp.mu.Lock()
+		fp.fetcherRunning = false
+		fp.mu.Unlock()
+		atomic.AddInt64(&rm.fetcherCount, -1)
+	}()
+
+	backoff := fetcherBackoffMin
+	for {
+		select {
+		case <-rm.ctx.Done():
+			return
+		case <-fp.stop:
+			return
+		default:
+		}
+
+		if rm.fetchOnce(fp) {
+			backoff = fetcherBackoffMin
+			continue // data or a clean empty long poll — fetch again at once
+		}
+
+		// Fetch round failed: back off before retrying.
+		timer := time.NewTimer(backoff)
+		select {
+		case <-rm.ctx.Done():
+			timer.Stop()
+			return
+		case <-fp.stop:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > fetcherBackoffMax {
+			backoff = fetcherBackoffMax
+		}
 	}
 }
 
 // fetchOnce performs one fetch round for a followed partition: it reconciles
 // divergence with the leader (KIP-101 epoch check on the first fetch under a
-// new epoch/leader), asks the leader for records after our LEO, and appends
-// what it gets.
-func (rm *ReplicaManager) fetchOnce(fp *followerPartition) {
+// new epoch/leader), asks the leader for records after our LEO (long-polling
+// up to followerFetchMaxWaitMs when caught up), and appends what it gets.
+// It reports whether the round succeeded; a false return asks the caller to
+// back off before retrying.
+func (rm *ReplicaManager) fetchOnce(fp *followerPartition) bool {
 	fp.mu.Lock()
 	leaderAddr := fp.leaderAddr
 	epoch := fp.epoch
@@ -783,12 +970,12 @@ func (rm *ReplicaManager) fetchOnce(fp *followerPartition) {
 	fp.mu.Unlock()
 
 	if leaderAddr == "" {
-		return
+		return false // leader unknown — wait for Reconcile to fill it in
 	}
 
 	log, err := rm.broker.getOrCreateLogForPartition(topic, partition)
 	if err != nil {
-		return
+		return false
 	}
 
 	// KIP-101 precise truncation: before fetching any data under a new
@@ -796,14 +983,15 @@ func (rm *ReplicaManager) fetchOnce(fp *followerPartition) {
 	// anything we hold past that point.
 	if needTruncationCheck {
 		if !rm.runEpochTruncationCheck(fp, log, leaderAddr) {
-			return // leader unreachable or not ready — retry next tick
+			return false // leader unreachable or not ready — back off and retry
 		}
 	}
 
 	fetchOffset := log.GetLogEndOffset()
 
-	resp, err := rm.brokerClient.FetchFromLeader(
-		leaderAddr, topic, partition, fetchOffset, rm.fetchMaxBytes, rm.broker.nodeID, epoch,
+	resp, err := rm.brokerClient.FetchFromLeaderLongPoll(
+		rm.ctx, leaderAddr, topic, partition, fetchOffset, rm.fetchMaxBytes,
+		rm.broker.nodeID, epoch, followerFetchMaxWaitMs,
 	)
 	if err != nil {
 		logger.Debug("Replica fetch failed",
@@ -811,7 +999,7 @@ func (rm *ReplicaManager) fetchOnce(fp *followerPartition) {
 			zap.String("topic", topic),
 			zap.Int32("partition", partition),
 			zap.Error(err))
-		return
+		return false
 	}
 
 	if resp.Error != "" {
@@ -824,7 +1012,7 @@ func (rm *ReplicaManager) fetchOnce(fp *followerPartition) {
 			fp.mu.Unlock()
 			rm.Reconcile()
 		}
-		return
+		return false
 	}
 
 	// Fallback divergence reconciliation (logs without epoch history): if we
@@ -840,7 +1028,7 @@ func (rm *ReplicaManager) fetchOnce(fp *followerPartition) {
 			zap.Int64("records_discarded", fetchOffset-resp.LogEndOffset))
 		if err := log.TruncateTo(resp.LogEndOffset); err != nil {
 			logger.Error("Failed to truncate divergent log", zap.Error(err))
-			return
+			return false
 		}
 		log.TruncateEpochsFrom(resp.LogEndOffset)
 	}
@@ -874,7 +1062,7 @@ func (rm *ReplicaManager) fetchOnce(fp *followerPartition) {
 				zap.Int32("partition", partition),
 				zap.Int64("offset", record.Offset),
 				zap.Error(err))
-			return
+			return false
 		}
 	}
 
@@ -892,6 +1080,7 @@ func (rm *ReplicaManager) fetchOnce(fp *followerPartition) {
 	fp.mu.Unlock()
 
 	rm.hwCheckpoint.set(partitionKey(topic, partition), hwNow)
+	return true
 }
 
 // ---------------------------------------------------------------------------

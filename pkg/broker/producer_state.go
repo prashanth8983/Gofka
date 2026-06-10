@@ -2,16 +2,41 @@ package broker
 
 import (
 	"fmt"
+	"hash/fnv"
+	"strconv"
 	"sync"
 	"time"
 )
+
+// producerStateShardCount is the number of independently locked shards the
+// producer-state table is split across. Producer IDs are hashed onto shards,
+// so produces from different producers never contend on the same mutex (a
+// single global mutex here serialized every idempotent produce across all
+// partitions).
+const producerStateShardCount = 32
 
 // producerStateManager implements idempotent-producer deduplication. Each
 // producer session carries a unique producer ID and a monotonically
 // increasing sequence number per partition; retries of an already-appended
 // message are detected by sequence number and answered with the original
 // offset instead of being appended again.
+//
+// State is sharded by producer ID so concurrent producers proceed in
+// parallel; all state for one producer ID lives in exactly one shard, which
+// preserves the per-producer check/record/epoch semantics of the previous
+// single-mutex implementation.
 type producerStateManager struct {
+	shards [producerStateShardCount]producerStateShard
+
+	// expiry removes idle producer sessions; a producer that has been silent
+	// this long loses dedup protection (matching Kafka's
+	// producer.id.expiration.ms behavior). Immutable after construction.
+	expiry time.Duration
+}
+
+// producerStateShard holds the dedup sessions and observed epochs for the
+// subset of producer IDs that hash onto it.
+type producerStateShard struct {
 	mu        sync.Mutex
 	producers map[string]*producerState
 
@@ -25,11 +50,6 @@ type producerStateManager struct {
 	// bumped-epoch markers reach every partition before InitProducerId
 	// returns).
 	epochs map[string]int32
-
-	// expiry removes idle producer sessions; a producer that has been silent
-	// this long loses dedup protection (matching Kafka's
-	// producer.id.expiration.ms behavior).
-	expiry time.Duration
 }
 
 type producerState struct {
@@ -54,25 +74,43 @@ func (e *errOutOfOrderSequence) Error() string {
 }
 
 func newProducerStateManager() *producerStateManager {
-	return &producerStateManager{
-		producers: make(map[string]*producerState),
-		epochs:    make(map[string]int32),
-		expiry:    15 * time.Minute,
+	m := &producerStateManager{
+		expiry: 15 * time.Minute,
 	}
+	for i := range m.shards {
+		m.shards[i].producers = make(map[string]*producerState)
+		m.shards[i].epochs = make(map[string]int32)
+	}
+	return m
+}
+
+// shard returns the shard owning all state for the given producer ID.
+func (m *producerStateManager) shard(producerID string) *producerStateShard {
+	h := fnv.New32a()
+	h.Write([]byte(producerID))
+	return &m.shards[h.Sum32()%producerStateShardCount]
+}
+
+// sequenceKey builds the per-producer partition key ("topic-partition").
+// It is local to the producer-state tables, so it only needs to be
+// consistent with itself.
+func sequenceKey(topic string, partition int32) string {
+	return topic + "-" + strconv.FormatInt(int64(partition), 10)
 }
 
 // checkEpoch fences zombie transactional producers at the data path: it
 // rejects an epoch lower than the highest one observed for the producer ID
 // and records a higher one. Equal epochs always pass.
 func (m *producerStateManager) checkEpoch(producerID string, epoch int32) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	s := m.shard(producerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	if current, ok := m.epochs[producerID]; ok && epoch < current {
+	if current, ok := s.epochs[producerID]; ok && epoch < current {
 		return fmt.Errorf("fenced: producer epoch %d is older than current epoch %d for producer %s",
 			epoch, current, producerID)
 	} else if !ok || epoch > current {
-		m.epochs[producerID] = epoch
+		s.epochs[producerID] = epoch
 	}
 	return nil
 }
@@ -80,10 +118,11 @@ func (m *producerStateManager) checkEpoch(producerID string, epoch int32) error 
 // observeEpoch raises the known epoch for a producer ID without validating
 // (used when the coordinator bumps an epoch or a txn marker carries one).
 func (m *producerStateManager) observeEpoch(producerID string, epoch int32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if current, ok := m.epochs[producerID]; !ok || epoch > current {
-		m.epochs[producerID] = epoch
+	s := m.shard(producerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current, ok := s.epochs[producerID]; !ok || epoch > current {
+		s.epochs[producerID] = epoch
 	}
 }
 
@@ -92,10 +131,11 @@ func (m *producerStateManager) observeEpoch(producerID string, epoch int32) {
 // the last accepted one is new; equal or lower is a duplicate; a gap is an
 // out-of-order error the producer must handle by re-establishing itself.
 func (m *producerStateManager) check(producerID, topic string, partition int32, sequence int64) (bool, int64, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	s := m.shard(producerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	ps, ok := m.producers[producerID]
+	ps, ok := s.producers[producerID]
 	if !ok {
 		// First contact from this producer: any starting sequence is
 		// accepted (supports producers resuming after broker restart).
@@ -103,7 +143,7 @@ func (m *producerStateManager) check(producerID, topic string, partition int32, 
 	}
 	ps.lastSeen = time.Now()
 
-	key := partitionKey(topic, partition)
+	key := sequenceKey(topic, partition)
 	seq, ok := ps.partitions[key]
 	if !ok {
 		return false, 0, nil
@@ -126,16 +166,17 @@ func (m *producerStateManager) check(producerID, topic string, partition int32, 
 // record stores the accepted (sequence, offset) pair after a successful
 // append.
 func (m *producerStateManager) record(producerID, topic string, partition int32, sequence, offset int64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	s := m.shard(producerID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	ps, ok := m.producers[producerID]
+	ps, ok := s.producers[producerID]
 	if !ok {
 		ps = &producerState{partitions: make(map[string]*partitionSequence)}
-		m.producers[producerID] = ps
+		s.producers[producerID] = ps
 	}
 	ps.lastSeen = time.Now()
-	ps.partitions[partitionKey(topic, partition)] = &partitionSequence{
+	ps.partitions[sequenceKey(topic, partition)] = &partitionSequence{
 		lastSequence: sequence,
 		lastOffset:   offset,
 	}
@@ -143,13 +184,15 @@ func (m *producerStateManager) record(producerID, topic string, partition int32,
 
 // expireIdle removes producer sessions idle longer than the expiry window.
 func (m *producerStateManager) expireIdle() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	cutoff := time.Now().Add(-m.expiry)
-	for id, ps := range m.producers {
-		if ps.lastSeen.Before(cutoff) {
-			delete(m.producers, id)
+	for i := range m.shards {
+		s := &m.shards[i]
+		s.mu.Lock()
+		for id, ps := range s.producers {
+			if ps.lastSeen.Before(cutoff) {
+				delete(s.producers, id)
+			}
 		}
+		s.mu.Unlock()
 	}
 }
