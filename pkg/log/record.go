@@ -13,7 +13,9 @@ import (
 //	          [keyLen 4B BE, 0xFFFFFFFF = nil key][key][value]
 //
 // attrs bit layout: bits 0-2 = compression codec of the value
-// (0=none, 1=gzip, 2=snappy, 3=lz4); bits 3-7 reserved (must be 0).
+// (0=none, 1=gzip, 2=snappy, 3=lz4); bit 3 = control record (transaction
+// commit/abort marker, never surfaced to consumers); bits 4-7 reserved
+// (must be 0).
 //
 // Embedding the offset in the record makes the log position-independent:
 // compaction can remove records (leaving offset holes) and recovery can derive
@@ -43,7 +45,26 @@ const (
 
 	// codecMask selects the compression codec bits (0-2) of attrs.
 	codecMask byte = 0x07
+
+	// controlMask selects the control-record bit (3) of attrs. A control
+	// record is broker-internal (e.g. a transaction commit/abort marker) and
+	// is never surfaced to consumers; its value carries broker metadata
+	// rather than application data.
+	controlMask byte = 0x08
 )
+
+// IsControl reports whether the attrs byte marks a control record
+// (transaction commit/abort marker). Control records are internal to the
+// broker and must be skipped when serving consumers.
+func IsControl(attrs byte) bool {
+	return attrs&controlMask != 0
+}
+
+// AttrsWithControl returns attrs with the control-record bit (3) set,
+// preserving the remaining bits.
+func AttrsWithControl(attrs byte) byte {
+	return attrs | controlMask
+}
 
 // CodecFromAttrs extracts the compression codec (bits 0-2) from an attrs byte.
 func CodecFromAttrs(attrs byte) byte {

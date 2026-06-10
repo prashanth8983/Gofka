@@ -28,7 +28,23 @@ const (
 	ConfigMinInsyncReplicas = "min.insync.replicas"
 	// ConfigMaxMessageBytes is the largest record batch size allowed for the topic.
 	ConfigMaxMessageBytes = "max.message.bytes"
+	// ConfigRemoteStorageEnable offloads closed segments to the remote tier.
+	ConfigRemoteStorageEnable = "remote.storage.enable"
+	// ConfigLocalRetentionMs bounds how long closed segments stay on local
+	// disk when remote storage is enabled (they remain readable from the
+	// remote tier up to retention.ms).
+	ConfigLocalRetentionMs = "local.retention.ms"
+	// ConfigLocalRetentionBytes bounds local disk usage when remote storage
+	// is enabled.
+	ConfigLocalRetentionBytes = "local.retention.bytes"
 )
+
+// TxnTopicName is the internal compacted topic holding transaction state.
+const TxnTopicName = "__gofka_txn"
+
+// DefaultTxnTopicPartitions is the default partition count for the internal
+// transaction-state topic.
+const DefaultTxnTopicPartitions int32 = 8
 
 // Valid values for ConfigCleanupPolicy.
 const (
@@ -49,17 +65,22 @@ const DefaultOffsetsTopicPartitions int32 = 8
 
 // numericConfigKeys are the recognized keys whose values must parse as int64.
 var numericConfigKeys = map[string]bool{
-	ConfigRetentionMs:       true,
-	ConfigRetentionBytes:    true,
-	ConfigSegmentBytes:      true,
-	ConfigMinInsyncReplicas: true,
-	ConfigMaxMessageBytes:   true,
+	ConfigRetentionMs:         true,
+	ConfigRetentionBytes:      true,
+	ConfigSegmentBytes:        true,
+	ConfigMinInsyncReplicas:   true,
+	ConfigMaxMessageBytes:     true,
+	ConfigLocalRetentionMs:    true,
+	ConfigLocalRetentionBytes: true,
 }
 
 // Broker represents the metadata for a Gofka broker.
 type Broker struct {
 	ID   string `json:"id"`
 	Addr string `json:"addr"`
+	// Rack is the broker's failure domain (datacenter rack, AZ). Used for
+	// rack-aware replica placement and closest-replica consumer fetch.
+	Rack string `json:"rack,omitempty"`
 }
 
 // Topic represents the metadata for a Gofka topic.
@@ -107,6 +128,10 @@ func ValidateTopicConfig(cfg map[string]string) error {
 		case numericConfigKeys[key]:
 			if _, err := strconv.ParseInt(value, 10, 64); err != nil {
 				return fmt.Errorf("invalid value %q for config %q: must be an integer", value, key)
+			}
+		case key == ConfigRemoteStorageEnable:
+			if value != "true" && value != "false" {
+				return fmt.Errorf("invalid value %q for config %q: must be true or false", value, key)
 			}
 		case key == ConfigCleanupPolicy:
 			if value != CleanupPolicyDelete && value != CleanupPolicyCompact {

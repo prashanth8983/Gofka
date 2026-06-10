@@ -45,6 +45,21 @@ type LogConfig struct {
 	// removes whole segments via RetentionBytes/RetentionAge; "compact"
 	// keeps only the latest record per key (size/age deletion is disabled).
 	CleanupPolicy string
+	// RemoteStorage, when non-nil, enables tiered storage: closed segments
+	// are uploaded to the remote tier, local copies are reclaimed by the
+	// LOCAL retention policy, and RetentionBytes/RetentionAge become the
+	// TOTAL (remote-inclusive) retention policy. Tiering is disabled for
+	// compacted topics (CleanupPolicy "compact"). See tiered.go.
+	RemoteStorage RemoteStorage
+	// LocalRetentionBytes caps the bytes kept on local disk once segments
+	// are safely uploaded. Zero falls back to RetentionBytes.
+	LocalRetentionBytes int64
+	// LocalRetentionAge bounds how long uploaded segments stay on local
+	// disk. Zero falls back to RetentionAge.
+	LocalRetentionAge time.Duration
+	// RemoteFetchCacheDir is where remote segments are downloaded for
+	// reads. Empty defaults to <logdir>/.remote-cache.
+	RemoteFetchCacheDir string
 }
 
 // DefaultLogConfig returns the production defaults.
@@ -73,6 +88,10 @@ type Log struct {
 
 	// epochs is the leader-epoch -> start-offset checkpoint (KIP-101 style).
 	epochs *epochCheckpoint
+
+	// remote holds the tiered-storage state (see tiered.go); inert when
+	// config.RemoteStorage is nil.
+	remote remoteTierState
 
 	done   chan struct{}
 	closed bool
@@ -117,6 +136,10 @@ func NewLogWithConfig(dir string, config *LogConfig) (*Log, error) {
 		return nil, fmt.Errorf("failed to load leader epoch checkpoint: %w", err)
 	}
 	l.epochs = epochs
+
+	if err := l.initRemoteTier(); err != nil {
+		return nil, err
+	}
 
 	l.wg.Add(1)
 	go l.maintenanceLoop()
@@ -220,7 +243,7 @@ func (l *Log) maintenanceLoop() {
 			if l.config.CleanupPolicy == CleanupPolicyCompact {
 				_ = l.Compact()
 			} else {
-				l.ApplyRetention()
+				l.TierAndApplyRetention()
 			}
 		}
 	}
@@ -259,6 +282,9 @@ func (l *Log) Close() error {
 		if err := s.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if err := l.closeRemoteSegmentsLocked(); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	return firstErr
 }
@@ -413,7 +439,13 @@ func (l *Log) Read(offset int64) ([]byte, error) {
 
 // ReadRecord reads the key and value of the record at a given offset.
 // Returns ErrOffsetCompacted if the record was removed by compaction.
+// Offsets below the local base offset are served from the remote tier when
+// tiered storage is enabled.
 func (l *Log) ReadRecord(offset int64) (key, value []byte, err error) {
+	if k, v, handled, rerr := l.readRecordRemote(offset); handled {
+		return k, v, rerr
+	}
+
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
@@ -439,6 +471,10 @@ func (l *Log) ReadRecord(offset int64) (key, value []byte, err error) {
 // replication between brokers via AppendEnvelope — plus the next offset to
 // read. Offsets compacted away are skipped.
 func (l *Log) ReadBatch(startOffset int64, maxBytes int64) ([][]byte, int64, error) {
+	if envelopes, next, handled, err := l.readBatchTiered(startOffset, maxBytes); handled {
+		return envelopes, next, err
+	}
+
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	return l.readEnvelopesLocked(startOffset, maxBytes)
@@ -448,10 +484,7 @@ func (l *Log) ReadBatch(startOffset int64, maxBytes int64) ([][]byte, int64, err
 // for consumers. Offset holes left by compaction are skipped. Returns the
 // values and the next offset to read.
 func (l *Log) ReadValues(startOffset int64, maxBytes int64) ([][]byte, int64, error) {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-
-	envelopes, nextOffset, err := l.readEnvelopesLocked(startOffset, maxBytes)
+	envelopes, nextOffset, err := l.ReadBatch(startOffset, maxBytes)
 	if err != nil {
 		return nil, nextOffset, err
 	}
@@ -659,10 +692,17 @@ func (l *Log) GetLogEndOffset() int64 {
 	return l.activeSegment.NextOffset()
 }
 
-// GetBaseOffset returns the earliest offset still present in the log.
+// GetBaseOffset returns the earliest offset still available, across the
+// remote tier (when tiered storage is enabled) and the local segments.
 func (l *Log) GetBaseOffset() int64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+
+	if remoteBase, ok := l.remoteBaseOffsetLocked(); ok {
+		if len(l.segments) == 0 || remoteBase < l.segments[0].BaseOffset() {
+			return remoteBase
+		}
+	}
 
 	if len(l.segments) == 0 {
 		return 0

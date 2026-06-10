@@ -45,7 +45,7 @@ func (b *Broker) DeleteTopic(topicName string) error {
 	if topicName == "" {
 		return fmt.Errorf("topic name cannot be empty")
 	}
-	if topicName == metadata.OffsetsTopicName {
+	if topicName == metadata.OffsetsTopicName || topicName == metadata.TxnTopicName {
 		return fmt.Errorf("cannot delete internal topic %q", metadata.OffsetsTopicName)
 	}
 	if _, exists := b.metadataStore.GetTopic(topicName); !exists {

@@ -109,6 +109,50 @@ remove `- --bootstrap` from broker1's `command:` (and optionally add
 `- --peers=127.0.0.1:19093`) before restarting it; with existing Raft state
 on its volume it resumes as a normal cluster member.
 
+## Optional: Kafka bridge and tiered storage
+
+Both features are flag-driven and off by default; enable them by adding
+flags to a broker's `command:` list.
+
+**Kafka wire-protocol bridge** — add a `--kafka.addr` flag and publish the
+port (each broker needs its own port in the shared namespace):
+
+```yaml
+  broker1:
+    command:
+      # ... existing flags ...
+      - --kafka.addr=:9095
+    ports:
+      # ... existing ports ...
+      - "9095:9095"
+```
+
+Then any Kafka client can talk to `localhost:9095` (direct partition
+assignment, protocol capped at Kafka 2.3 — see
+[../docs/kafka-compat.md](../docs/kafka-compat.md)):
+
+```bash
+echo 'hello' | kcat -b localhost:9095 -t orders -P
+kcat -b localhost:9095 -t orders -p 0 -o beginning -C
+```
+
+**Tiered storage** — point `--remote.storage.dir` at a directory on the
+broker's volume (or a separate mount standing in for the remote tier):
+
+```yaml
+  broker1:
+    command:
+      # ... existing flags ...
+      - --remote.storage.dir=/data/remote
+```
+
+Then create topics with `remote.storage.enable=true` (plus
+`local.retention.ms`/`local.retention.bytes` to bound local disk). Lifecycle
+and on-disk layout are described in
+[../docs/operations.md](../docs/operations.md#tiered-storage). Note the
+remote dir holds real data once segments tier out — keep it on a volume,
+not tmpfs.
+
 ## Multi-host clusters
 
 `--raft.addr` accepts an explicit `host:port` (e.g. `--raft.addr=broker1:19092`),

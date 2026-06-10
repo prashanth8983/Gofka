@@ -181,6 +181,142 @@ func (c *ClusterClient) CreateTopic(topicName string, numPartitions, replication
 	return createTopicResp.CreateTopicResponse, nil
 }
 
+// CreateTopicWithConfig is CreateTopic with per-topic config overrides
+// (e.g. {"cleanup.policy": "compact", "max.message.bytes": "1048576"}).
+// The broker validates the config and rejects unknown keys or bad values.
+func (c *ClusterClient) CreateTopicWithConfig(topicName string, partitions, rf int32, config map[string]string) (*gofkav1.CreateTopicResponse, error) {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_CreateTopicRequest{
+			CreateTopicRequest: &gofkav1.CreateTopicRequest{
+				TopicName:         topicName,
+				NumPartitions:     partitions,
+				ReplicationFactor: rf,
+				Config:            config,
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	createTopicResp, ok := resp.Value.(*gofkav1.Response_CreateTopicResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	return createTopicResp.CreateTopicResponse, nil
+}
+
+// InitProducerID starts (or resumes) a producer session on the broker. A
+// non-empty transactionalID returns a stable producer id whose new epoch
+// fences every earlier session with the same id.
+func (c *ClusterClient) InitProducerID(transactionalID string, timeoutMs int32) (producerID string, producerEpoch int32, err error) {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_InitProducerIdRequest{
+			InitProducerIdRequest: &gofkav1.InitProducerIdRequest{
+				TransactionalId:      transactionalID,
+				TransactionTimeoutMs: timeoutMs,
+			},
+		},
+	})
+	if err != nil {
+		return "", 0, err
+	}
+
+	initResp, ok := resp.Value.(*gofkav1.Response_InitProducerIdResponse)
+	if !ok {
+		return "", 0, fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if initResp.InitProducerIdResponse.Error != "" {
+		return "", 0, fmt.Errorf("init producer id failed: %s", initResp.InitProducerIdResponse.Error)
+	}
+	return initResp.InitProducerIdResponse.ProducerId, initResp.InitProducerIdResponse.ProducerEpoch, nil
+}
+
+// AddPartitionsToTxn registers partitions touched by the current transaction
+// with its coordinator. Must be called before producing to those partitions.
+func (c *ClusterClient) AddPartitionsToTxn(transactionalID, producerID string, producerEpoch int32, topic string, partitions []int32) error {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_AddPartitionsToTxnRequest{
+			AddPartitionsToTxnRequest: &gofkav1.AddPartitionsToTxnRequest{
+				TransactionalId: transactionalID,
+				ProducerId:      producerID,
+				ProducerEpoch:   producerEpoch,
+				Topic:           topic,
+				Partitions:      partitions,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	addResp, ok := resp.Value.(*gofkav1.Response_AddPartitionsToTxnResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if !addResp.AddPartitionsToTxnResponse.Success {
+		return fmt.Errorf("add partitions to txn failed: %s", addResp.AddPartitionsToTxnResponse.Error)
+	}
+	return nil
+}
+
+// TxnOffsetCommit stages a consumer-offset commit inside a transaction; it is
+// applied only if the transaction commits.
+func (c *ClusterClient) TxnOffsetCommit(transactionalID, producerID string, producerEpoch int32, groupID, topic string, partition int32, offset int64) error {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_TxnOffsetCommitRequest{
+			TxnOffsetCommitRequest: &gofkav1.TxnOffsetCommitRequest{
+				TransactionalId: transactionalID,
+				ProducerId:      producerID,
+				ProducerEpoch:   producerEpoch,
+				GroupId:         groupID,
+				Topic:           topic,
+				Partition:       partition,
+				Offset:          offset,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	tocResp, ok := resp.Value.(*gofkav1.Response_TxnOffsetCommitResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if !tocResp.TxnOffsetCommitResponse.Success {
+		return fmt.Errorf("txn offset commit failed: %s", tocResp.TxnOffsetCommitResponse.Error)
+	}
+	return nil
+}
+
+// EndTxn commits (committed=true) or aborts (committed=false) the open
+// transaction for the given transactional id.
+func (c *ClusterClient) EndTxn(transactionalID, producerID string, producerEpoch int32, committed bool) error {
+	resp, err := c.roundTrip(&gofkav1.Request{
+		Value: &gofkav1.Request_EndTxnRequest{
+			EndTxnRequest: &gofkav1.EndTxnRequest{
+				TransactionalId: transactionalID,
+				ProducerId:      producerID,
+				ProducerEpoch:   producerEpoch,
+				Committed:       committed,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	endResp, ok := resp.Value.(*gofkav1.Response_EndTxnResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp.Value)
+	}
+	if !endResp.EndTxnResponse.Success {
+		return fmt.Errorf("end txn failed: %s", endResp.EndTxnResponse.Error)
+	}
+	return nil
+}
+
 // DeleteTopic sends a DeleteTopicRequest to the broker. Deleting a topic
 // that does not exist is a no-op on the broker side.
 func (c *ClusterClient) DeleteTopic(topicName string) error {

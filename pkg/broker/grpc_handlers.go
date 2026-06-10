@@ -193,6 +193,89 @@ func (w *grpcBrokerWrapper) requireCoordinator(groupID string) error {
 	return fmt.Errorf("not coordinator for group %s (coordinator is %s)", groupID, id)
 }
 
+// requireTxnCoordinator checks that this broker may serve a transactional-id
+// scoped request locally. Like requireCoordinator, these handlers are the
+// receiving end of coordinator proxying and must NEVER re-proxy: if this
+// broker is not the coordinator (e.g. leadership moved mid-flight), a clear
+// error is returned and the sender retries against fresh metadata.
+func (w *grpcBrokerWrapper) requireTxnCoordinator(txnID string) error {
+	if _, ok := w.broker.metadataStore.GetTopic(metadata.TxnTopicName); !ok {
+		return nil // txn topic not provisioned — standalone mode
+	}
+	if w.broker.isTxnCoordinatorFor(txnID) {
+		return nil
+	}
+	id, _, err := w.broker.FindTxnCoordinator(txnID)
+	if err != nil {
+		return fmt.Errorf("not txn coordinator for %s: %v", txnID, err)
+	}
+	return fmt.Errorf("not txn coordinator for %s (coordinator is %s)", txnID, id)
+}
+
+// InitProducerId handles a (possibly proxied) producer session init on the
+// transactional id's coordinator.
+func (w *grpcBrokerWrapper) InitProducerId(ctx context.Context, req *gofkav1.InitProducerIdRequest) (*gofkav1.InitProducerIdResponse, error) {
+	if req.TransactionalId == "" {
+		// Idempotence-only session: any broker can mint a synthetic pid.
+		pid, epoch, err := w.broker.InitProducerID("", req.TransactionTimeoutMs)
+		if err != nil {
+			return &gofkav1.InitProducerIdResponse{Error: err.Error()}, nil
+		}
+		return &gofkav1.InitProducerIdResponse{ProducerId: pid, ProducerEpoch: epoch}, nil
+	}
+	if err := w.requireTxnCoordinator(req.TransactionalId); err != nil {
+		return &gofkav1.InitProducerIdResponse{Error: err.Error()}, nil
+	}
+	pid, epoch, err := w.broker.txnCoordinator.initProducerIDLocal(req.TransactionalId, req.TransactionTimeoutMs)
+	if err != nil {
+		return &gofkav1.InitProducerIdResponse{Error: err.Error()}, nil
+	}
+	return &gofkav1.InitProducerIdResponse{ProducerId: pid, ProducerEpoch: epoch}, nil
+}
+
+// AddPartitionsToTxn handles partition registration on the coordinator.
+func (w *grpcBrokerWrapper) AddPartitionsToTxn(ctx context.Context, req *gofkav1.AddPartitionsToTxnRequest) (*gofkav1.AddPartitionsToTxnResponse, error) {
+	if err := w.requireTxnCoordinator(req.TransactionalId); err != nil {
+		return &gofkav1.AddPartitionsToTxnResponse{Success: false, Error: err.Error()}, nil
+	}
+	if err := w.broker.txnCoordinator.addPartitionsLocal(req.TransactionalId, req.ProducerId, req.ProducerEpoch, req.Topic, req.Partitions); err != nil {
+		return &gofkav1.AddPartitionsToTxnResponse{Success: false, Error: err.Error()}, nil
+	}
+	return &gofkav1.AddPartitionsToTxnResponse{Success: true}, nil
+}
+
+// TxnOffsetCommit handles a staged offset commit on the coordinator.
+func (w *grpcBrokerWrapper) TxnOffsetCommit(ctx context.Context, req *gofkav1.TxnOffsetCommitRequest) (*gofkav1.TxnOffsetCommitResponse, error) {
+	if err := w.requireTxnCoordinator(req.TransactionalId); err != nil {
+		return &gofkav1.TxnOffsetCommitResponse{Success: false, Error: err.Error()}, nil
+	}
+	if err := w.broker.txnCoordinator.txnOffsetCommitLocal(req.TransactionalId, req.ProducerId, req.ProducerEpoch, req.GroupId, req.Topic, req.Partition, req.Offset); err != nil {
+		return &gofkav1.TxnOffsetCommitResponse{Success: false, Error: err.Error()}, nil
+	}
+	return &gofkav1.TxnOffsetCommitResponse{Success: true}, nil
+}
+
+// EndTxn handles transaction commit/abort on the coordinator.
+func (w *grpcBrokerWrapper) EndTxn(ctx context.Context, req *gofkav1.EndTxnRequest) (*gofkav1.EndTxnResponse, error) {
+	if err := w.requireTxnCoordinator(req.TransactionalId); err != nil {
+		return &gofkav1.EndTxnResponse{Success: false, Error: err.Error()}, nil
+	}
+	if err := w.broker.txnCoordinator.endTxnLocal(req.TransactionalId, req.ProducerId, req.ProducerEpoch, req.Committed); err != nil {
+		return &gofkav1.EndTxnResponse{Success: false, Error: err.Error()}, nil
+	}
+	return &gofkav1.EndTxnResponse{Success: true}, nil
+}
+
+// WriteTxnMarker appends a commit/abort control record on a partition this
+// broker leads. Sent by transaction coordinators during EndTxn; never
+// re-forwarded (the coordinator retries against fresh metadata on error).
+func (w *grpcBrokerWrapper) WriteTxnMarker(ctx context.Context, req *gofkav1.WriteTxnMarkerRequest) (*gofkav1.WriteTxnMarkerResponse, error) {
+	if err := w.broker.writeTxnMarkerLocal(req.Topic, req.Partition, req.ProducerId, req.ProducerEpoch, req.Committed); err != nil {
+		return &gofkav1.WriteTxnMarkerResponse{Success: false, Error: err.Error()}, nil
+	}
+	return &gofkav1.WriteTxnMarkerResponse{Success: true}, nil
+}
+
 // OffsetCommit handles a proxied offset commit on the group's coordinator.
 func (w *grpcBrokerWrapper) OffsetCommit(ctx context.Context, req *gofkav1.OffsetCommitRequest) (*gofkav1.OffsetCommitResponse, error) {
 	if err := w.requireCoordinator(req.GroupId); err != nil {

@@ -32,6 +32,8 @@ message ProduceRequest {
   string producer_id = 7; // idempotent producer session ID (empty = non-idempotent)
   int64 base_sequence = 8; // sequence number of the first message in this request
   int32 compression_codec = 9; // codec of message VALUES: 0=none, 1=gzip, 2=snappy, 3=lz4
+  int32 producer_epoch = 10;   // fences zombie transactional producers
+  string transactional_id = 11; // non-empty marks this produce as part of a transaction
 }
 
 // Example: ProduceResponse represents a response to a produce request.
@@ -48,6 +50,7 @@ message ConsumeRequest {
   int64 offset = 3;
   int64 max_bytes = 4; // 0 = server default
   int32 max_wait_ms = 5; // long-poll: wait up to this long for data (0 = return immediately)
+  int32 isolation_level = 6; // 0 = read_uncommitted, 1 = read_committed
 }
 
 // ConsumeResponse represents a response to a consume request.
@@ -55,6 +58,13 @@ message ConsumeResponse {
   repeated bytes messages = 1; // Legacy: raw message bytes
   repeated Message records = 2; // New: messages with headers support
   int64 high_watermark = 3; // last committed offset + 1; reads never go past this
+  int64 last_stable_offset = 4; // first offset still held by an open transaction
+  // next_offset is the offset the consumer should resume from after this
+  // batch. It can exceed offset + len(messages): transaction control records
+  // and (under read_committed) records of aborted transactions are filtered
+  // out of the batch but still occupy offsets. 0 means "not reported"
+  // (older broker); consumers then fall back to offset + len(messages).
+  int64 next_offset = 5;
 }
 
 // MetadataRequest represents a request for cluster metadata.
@@ -66,6 +76,7 @@ message MetadataRequest {
 message BrokerMetadata {
   string id = 1;
   string addr = 2;
+  string rack = 3; // failure domain for rack-aware placement and follower fetch
 }
 
 // PartitionMetadata represents metadata for a partition.
@@ -96,6 +107,7 @@ message CreateTopicRequest {
   string topic_name = 1;
   int32 num_partitions = 2;
   int32 replication_factor = 3;
+  map<string, string> config = 4; // per-topic config overrides (e.g. cleanup.policy)
 }
 
 message CreateTopicResponse {
@@ -245,6 +257,7 @@ message BrokerHeartbeatRequest {
   string node_id = 1;
   string broker_addr = 2;
   repeated PartitionStatus partitions = 3;
+  string rack = 4;
 }
 
 message BrokerHeartbeatResponse {
@@ -334,6 +347,84 @@ message SaslAuthenticateResponse {
   bool challenge = 4;   // true when another SASL round is required
 }
 
+
+// --- Transactions -----------------------------------------------------------
+
+// InitProducerId registers (or resumes) a transactional producer session.
+// The returned epoch fences all earlier sessions with the same
+// transactional id.
+message InitProducerIdRequest {
+  string transactional_id = 1; // empty = idempotence-only session
+  int32 transaction_timeout_ms = 2;
+}
+
+message InitProducerIdResponse {
+  string producer_id = 1;
+  int32 producer_epoch = 2;
+  string error = 3;
+}
+
+// AddPartitionsToTxn registers partitions touched by the current transaction
+// with its coordinator before any data is written to them.
+message AddPartitionsToTxnRequest {
+  string transactional_id = 1;
+  string producer_id = 2;
+  int32 producer_epoch = 3;
+  string topic = 4;
+  repeated int32 partitions = 5;
+}
+
+message AddPartitionsToTxnResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// TxnOffsetCommit stages a consumer-offset commit inside a transaction
+// (the consume-transform-produce EOS pattern).
+message TxnOffsetCommitRequest {
+  string transactional_id = 1;
+  string producer_id = 2;
+  int32 producer_epoch = 3;
+  string group_id = 4;
+  string topic = 5;
+  int32 partition = 6;
+  int64 offset = 7;
+}
+
+message TxnOffsetCommitResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// EndTxn commits or aborts the transaction; the coordinator then writes
+// control markers into every registered partition.
+message EndTxnRequest {
+  string transactional_id = 1;
+  string producer_id = 2;
+  int32 producer_epoch = 3;
+  bool committed = 4;
+}
+
+message EndTxnResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+// WriteTxnMarker is sent by the transaction coordinator to a partition
+// leader to append a commit/abort control record.
+message WriteTxnMarkerRequest {
+  string topic = 1;
+  int32 partition = 2;
+  string producer_id = 3;
+  int32 producer_epoch = 4;
+  bool committed = 5;
+}
+
+message WriteTxnMarkerResponse {
+  bool success = 1;
+  string error = 2;
+}
+
 message Request {
   oneof value {
     ProduceRequest produce_request = 1;
@@ -351,6 +442,10 @@ message Request {
     SaslAuthenticateRequest sasl_authenticate_request = 13;
     FindCoordinatorRequest find_coordinator_request = 14;
     DeleteTopicRequest delete_topic_request = 15;
+    InitProducerIdRequest init_producer_id_request = 16;
+    AddPartitionsToTxnRequest add_partitions_to_txn_request = 17;
+    EndTxnRequest end_txn_request = 18;
+    TxnOffsetCommitRequest txn_offset_commit_request = 19;
   }
 }
 
@@ -371,6 +466,10 @@ message Response {
     SaslAuthenticateResponse sasl_authenticate_response = 13;
     FindCoordinatorResponse find_coordinator_response = 14;
     DeleteTopicResponse delete_topic_response = 15;
+    InitProducerIdResponse init_producer_id_response = 16;
+    AddPartitionsToTxnResponse add_partitions_to_txn_response = 17;
+    EndTxnResponse end_txn_response = 18;
+    TxnOffsetCommitResponse txn_offset_commit_response = 19;
   }
 }
 
@@ -394,4 +493,9 @@ service GofkaService {
   rpc DeleteTopic(DeleteTopicRequest) returns (DeleteTopicResponse);
   rpc OffsetForLeaderEpoch(OffsetForLeaderEpochRequest) returns (OffsetForLeaderEpochResponse);
   rpc ReassignPartition(ReassignPartitionRequest) returns (ReassignPartitionResponse);
+  rpc InitProducerId(InitProducerIdRequest) returns (InitProducerIdResponse);
+  rpc AddPartitionsToTxn(AddPartitionsToTxnRequest) returns (AddPartitionsToTxnResponse);
+  rpc EndTxn(EndTxnRequest) returns (EndTxnResponse);
+  rpc TxnOffsetCommit(TxnOffsetCommitRequest) returns (TxnOffsetCommitResponse);
+  rpc WriteTxnMarker(WriteTxnMarkerRequest) returns (WriteTxnMarkerResponse);
 }

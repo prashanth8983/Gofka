@@ -363,26 +363,75 @@ func (p *Producer) backoff(attempt int) {
 	}
 }
 
+// produceOpts carries the optional extras of one produce request: record
+// keys (parallel to the values; nil entries mean unkeyed) and, for
+// transactional producers, the transaction identity that the broker uses for
+// zombie fencing and open-transaction tracking.
+type produceOpts struct {
+	// keys, when non-nil, is parallel to the value slice; a nil entry leaves
+	// that record unkeyed. When every key is nil the request falls back to
+	// the legacy value-only Messages encoding.
+	keys [][]byte
+	// txnID marks the produce as part of a transaction; epoch fences zombies.
+	txnID string
+	epoch int32
+}
+
+// hasKeys reports whether at least one record carries a non-nil key.
+func (o *produceOpts) hasKeys() bool {
+	if o == nil {
+		return false
+	}
+	for _, k := range o.keys {
+		if k != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // sendProduce sends a produce request on an existing connection. When the
 // producer is configured with a compression codec, message values are
 // compressed client-side and the codec is carried in the request; the broker
 // stores the compressed bytes and decompresses when serving consumers. If
 // compressing the batch would not shrink it, it is sent uncompressed.
-func (p *Producer) sendProduce(conn net.Conn, topic string, partition int32, messages [][]byte, baseSequence int64) (int64, error) {
+//
+// Keyed batches (opts.hasKeys) are encoded as Records (key+value pairs) so
+// the broker stores the key; unkeyed batches keep the legacy Messages
+// encoding. Transactional produces (opts.txnID non-empty) additionally carry
+// the transactional id and producer epoch.
+func (p *Producer) sendProduce(conn net.Conn, topic string, partition int32, messages [][]byte, baseSequence int64, opts *produceOpts) (int64, error) {
 	codec, payload := compressBatch(p.compression, messages)
+	produceReq := &gofkav1.ProduceRequest{
+		Topic:            topic,
+		Partition:        partition,
+		Acks:             int32(p.acks),
+		TimeoutMs:        int32(p.timeout / time.Millisecond),
+		ProducerId:       p.producerID,
+		BaseSequence:     baseSequence,
+		CompressionCodec: codec,
+	}
+	if opts.hasKeys() {
+		records := make([]*gofkav1.Message, len(payload))
+		for i, v := range payload {
+			var key []byte
+			if i < len(opts.keys) {
+				key = opts.keys[i]
+			}
+			records[i] = &gofkav1.Message{Key: key, Value: v}
+		}
+		produceReq.Records = records
+	} else {
+		produceReq.Messages = payload
+	}
+	if opts != nil && opts.txnID != "" {
+		produceReq.TransactionalId = opts.txnID
+		produceReq.ProducerEpoch = opts.epoch
+		// The broker uses the transactional id as the idempotence producer id.
+		produceReq.ProducerId = opts.txnID
+	}
 	req := &gofkav1.Request{
-		Value: &gofkav1.Request_ProduceRequest{
-			ProduceRequest: &gofkav1.ProduceRequest{
-				Topic:            topic,
-				Partition:        partition,
-				Messages:         payload,
-				Acks:             int32(p.acks),
-				TimeoutMs:        int32(p.timeout / time.Millisecond),
-				ProducerId:       p.producerID,
-				BaseSequence:     baseSequence,
-				CompressionCodec: codec,
-			},
-		},
+		Value: &gofkav1.Request_ProduceRequest{ProduceRequest: produceReq},
 	}
 
 	reqBuf, err := proto.Marshal(req)
@@ -429,10 +478,54 @@ func (p *Producer) sendProduce(conn net.Conn, topic string, partition int32, mes
 	return produceResp.ProduceResponse.Offset, nil
 }
 
+// isFencedError reports whether a broker error indicates that this producer
+// session has been fenced by a newer session (epoch conflict). Fenced
+// produces must never be retried: a newer producer with the same
+// transactional id owns the session now.
+func isFencedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "fenced") || strings.Contains(msg, "producer epoch")
+}
+
+// outOfOrderExpected parses the broker's "out of order sequence: expected N,
+// got M" error and returns (N, true) on a match.
+func outOfOrderExpected(err error) (int64, bool) {
+	if err == nil {
+		return 0, false
+	}
+	msg := err.Error()
+	idx := strings.Index(msg, "out of order sequence: expected ")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := msg[idx+len("out of order sequence: expected "):]
+	if end := strings.IndexByte(rest, ','); end >= 0 {
+		rest = rest[:end]
+	}
+	var n int64
+	if _, err := fmt.Sscanf(rest, "%d", &n); err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
 // produceToPartition sends a batch to one partition with retries, backoff,
 // and metadata refresh on leadership errors. The per-partition lock keeps a
 // single request in flight, so the broker sees strictly ordered sequences.
 func (p *Producer) produceToPartition(topic string, partition int32, messages [][]byte) (int64, error) {
+	return p.produceToPartitionOpts(topic, partition, messages, nil)
+}
+
+// produceToPartitionOpts is produceToPartition with optional record keys and
+// transaction identity (see produceOpts). For transactional produces, a
+// fencing error aborts immediately (never retried) and a sequence-gap error
+// resynchronizes the local sequence with the broker's expectation once — a
+// new session (bumped epoch) for a transactional id continues the broker-side
+// sequence numbering of the previous session.
+func (p *Producer) produceToPartitionOpts(topic string, partition int32, messages [][]byte, opts *produceOpts) (int64, error) {
 	lock := p.partitionLock(topic, partition)
 	lock.Lock()
 	defer lock.Unlock()
@@ -441,6 +534,9 @@ func (p *Producer) produceToPartition(topic string, partition int32, messages []
 	p.mu.Lock()
 	baseSequence := p.sequences[tp]
 	p.mu.Unlock()
+
+	transactional := opts != nil && opts.txnID != ""
+	resynced := false
 
 	var lastErr error
 	for attempt := 0; attempt <= p.retries; attempt++ {
@@ -455,8 +551,21 @@ func (p *Producer) produceToPartition(topic string, partition int32, messages []
 			continue
 		}
 
-		offset, err := p.sendProduce(conn, topic, partition, messages, baseSequence)
+		offset, err := p.sendProduce(conn, topic, partition, messages, baseSequence, opts)
 		if err != nil {
+			if transactional && isFencedError(err) {
+				return 0, err // fenced: a newer session owns this id, never retry
+			}
+			if transactional && !resynced {
+				if expected, ok := outOfOrderExpected(err); ok {
+					// The broker still tracks the previous session's sequences
+					// for this id: continue from where it left off.
+					resynced = true
+					baseSequence = expected
+					attempt-- // resync is not a failed delivery attempt
+					continue
+				}
+			}
 			lastErr = err
 			p.dropConn(topic, partition)
 			if strings.Contains(err.Error(), "not leader") {
@@ -482,13 +591,19 @@ func (p *Producer) Produce(topic string, message []byte) (int64, error) {
 }
 
 // ProduceWithKey sends a message with an explicit key for partition routing.
+// The key travels with the record (Records encoding) so the broker stores it
+// for log compaction and keyed consumption.
 func (p *Producer) ProduceWithKey(topic string, key, value []byte) (int64, error) {
 	numPartitions, err := p.partitionCount(topic)
 	if err != nil {
 		return 0, err
 	}
 	partition := p.partitionFor(key, numPartitions)
-	return p.produceToPartition(topic, partition, [][]byte{value})
+	var opts *produceOpts
+	if key != nil {
+		opts = &produceOpts{keys: [][]byte{key}}
+	}
+	return p.produceToPartitionOpts(topic, partition, [][]byte{value}, opts)
 }
 
 // ProduceToPartition sends a message to an explicit partition.

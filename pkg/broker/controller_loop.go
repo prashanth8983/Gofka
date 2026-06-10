@@ -50,6 +50,7 @@ func (b *Broker) startControllerLoops() {
 	go b.failoverMonitorLoop()
 	go b.producerStateJanitor()
 	go b.offsetsTopicLoop()
+	go b.txnJanitorLoop()
 }
 
 // offsetsTopicLoop makes sure the internal consumer-offsets topic exists with
@@ -65,7 +66,74 @@ func (b *Broker) offsetsTopicLoop() {
 			return
 		case <-ticker.C:
 			b.ensureOffsetsTopic()
+			b.ensureTxnTopicProvisioned()
 		}
+	}
+}
+
+// ensureTxnTopicProvisioned provisions metadata.TxnTopicName (the compacted
+// transaction-state topic) when this broker is the controller, mirroring
+// ensureOffsetsTopic: same stabilization gating before creation, replication
+// factor min(3, brokerCount), and cleanup.policy=compact applied afterwards.
+// The transaction coordinator additionally provisions the topic lazily on
+// first transactional use (txnCoordinator.ensureTxnTopic) — this loop is the
+// background path that also repairs the compaction policy.
+func (b *Broker) ensureTxnTopicProvisioned() {
+	if b.consensus == nil || !b.consensus.IsLeader() {
+		return
+	}
+	brokers := b.metadataStore.GetBrokers()
+	if len(brokers) == 0 {
+		return
+	}
+
+	topic, exists := b.metadataStore.GetTopic(metadata.TxnTopicName)
+	if !exists {
+		// Same cluster-forming gates as the offsets topic so a multi-broker
+		// cluster does not bake RF=1 into the txn topic forever.
+		b.controller.mu.Lock()
+		leaderSince := b.controller.leaderSince
+		b.controller.mu.Unlock()
+		if leaderSince.IsZero() || time.Since(leaderSince) < offsetsTopicProvisionDelay {
+			return
+		}
+		if len(brokers) < b.consensus.PeerCount() {
+			return
+		}
+		rf := int32(min(3, len(brokers)))
+		if err := b.CreateTopicWithReplication(metadata.TxnTopicName, metadata.DefaultTxnTopicPartitions, rf); err != nil {
+			logger.Warn("Failed to provision txn topic", zap.Error(err))
+			return
+		}
+		topic, exists = b.metadataStore.GetTopic(metadata.TxnTopicName)
+		if !exists {
+			return
+		}
+		logger.Info("Provisioned internal txn topic",
+			zap.String("topic", metadata.TxnTopicName),
+			zap.Int32("partitions", metadata.DefaultTxnTopicPartitions),
+			zap.Int32("replication_factor", rf))
+	}
+
+	if topic.ConfigString(metadata.ConfigCleanupPolicy, "") == metadata.CleanupPolicyCompact {
+		return // fully provisioned
+	}
+
+	updated := &metadata.Topic{
+		Name:              topic.Name,
+		NumPartitions:     topic.NumPartitions,
+		ReplicationFactor: topic.ReplicationFactor,
+		Config: map[string]string{
+			metadata.ConfigCleanupPolicy: metadata.CleanupPolicyCompact,
+		},
+	}
+	cmd, err := metadata.NewCommand("update_topic", updated)
+	if err != nil {
+		logger.Warn("Failed to build txn topic config update", zap.Error(err))
+		return
+	}
+	if err := b.consensus.Apply(cmd.ToBytes()); err != nil {
+		logger.Warn("Failed to apply txn topic config update", zap.Error(err))
 	}
 }
 
@@ -157,6 +225,7 @@ func (b *Broker) sendBrokerHeartbeat() {
 	req := &gofkav1.BrokerHeartbeatRequest{
 		NodeId:     b.nodeID,
 		BrokerAddr: b.addr,
+		Rack:       b.rack,
 		Partitions: b.replicationManager.LeaderStatuses(),
 	}
 
@@ -212,9 +281,15 @@ func (b *Broker) handleBrokerHeartbeat(req *gofkav1.BrokerHeartbeatRequest) {
 	b.controller.lastSeen[req.NodeId] = time.Now()
 	b.controller.mu.Unlock()
 
-	// Register unknown brokers in replicated metadata.
-	if _, known := b.metadataStore.GetBroker(req.NodeId); !known && req.BrokerAddr != "" {
-		cmd, err := metadata.NewCommand("add_broker", &metadata.Broker{ID: req.NodeId, Addr: req.BrokerAddr})
+	// Register unknown brokers in replicated metadata, and re-register known
+	// brokers whose rack changed (e.g. a broker restarted with --rack set).
+	existing, known := b.metadataStore.GetBroker(req.NodeId)
+	if (!known && req.BrokerAddr != "") || (known && existing.Rack != req.Rack) {
+		addr := req.BrokerAddr
+		if addr == "" && known {
+			addr = existing.Addr
+		}
+		cmd, err := metadata.NewCommand("add_broker", &metadata.Broker{ID: req.NodeId, Addr: addr, Rack: req.Rack})
 		if err == nil {
 			if err := b.consensus.Apply(cmd.ToBytes()); err != nil {
 				logger.Warn("Failed to register broker via Raft", zap.String("broker", req.NodeId), zap.Error(err))

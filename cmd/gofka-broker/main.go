@@ -32,6 +32,7 @@ func main() {
 	var logEncoding string
 	var minInsyncReplicas int
 	var replicationFactor int
+	var rack string
 	var tlsCert, tlsKey, tlsCA string
 	var tlsRequireClientCert bool
 	var usersFile string
@@ -47,6 +48,7 @@ func main() {
 	flag.StringVar(&logEncoding, "log.encoding", "console", "Log encoding: json, console")
 	flag.IntVar(&minInsyncReplicas, "min.insync.replicas", 1, "Minimum ISR size for acks=all produces")
 	flag.IntVar(&replicationFactor, "default.replication.factor", 1, "Replication factor for auto-created topics")
+	flag.StringVar(&rack, "rack", "", "Broker rack / failure domain (enables rack-aware replica placement and follower fetch)")
 	flag.StringVar(&tlsCert, "tls.cert", "", "TLS certificate file (enables TLS for client and gRPC listeners)")
 	flag.StringVar(&tlsKey, "tls.key", "", "TLS private key file")
 	flag.StringVar(&tlsCA, "tls.ca", "", "CA certificate for verifying peers")
@@ -55,6 +57,9 @@ func main() {
 	var produceByteRate, fetchByteRate int64
 	flag.Int64Var(&produceByteRate, "quota.produce.bytes", 0, "Per-principal produce byte rate per second (0 = unlimited)")
 	flag.Int64Var(&fetchByteRate, "quota.fetch.bytes", 0, "Per-principal fetch byte rate per second (0 = unlimited)")
+	var kafkaAddr, remoteStorageDir string
+	flag.StringVar(&kafkaAddr, "kafka.addr", "", "Kafka wire-protocol listener address (e.g. :9095); empty = disabled")
+	flag.StringVar(&remoteStorageDir, "remote.storage.dir", "", "Directory backing the tiered-storage remote tier; empty = disabled")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -75,6 +80,7 @@ func main() {
 		zap.String("node_id", nodeID),
 		zap.String("addr", addr),
 		zap.String("raft_addr", raftAddr),
+		zap.String("rack", rack),
 		zap.Bool("bootstrap", bootstrap),
 		zap.String("log_level", logLevel),
 	)
@@ -86,6 +92,7 @@ func main() {
 		LogDir:                   logDir,
 		RaftAddr:                 raftAddr,
 		RaftDir:                  raftDir,
+		Rack:                     rack,
 		MinInsyncReplicas:        int32(minInsyncReplicas),
 		DefaultReplicationFactor: int32(replicationFactor),
 		TLS: security.TLSOptions{
@@ -95,8 +102,10 @@ func main() {
 			RequireClientCert: tlsRequireClientCert,
 		},
 		UsersFile:       usersFile,
-		ProduceByteRate: produceByteRate,
-		FetchByteRate:   fetchByteRate,
+		ProduceByteRate:  produceByteRate,
+		FetchByteRate:    fetchByteRate,
+		KafkaAddr:        kafkaAddr,
+		RemoteStorageDir: remoteStorageDir,
 	})
 	if err != nil {
 		logger.Fatal("Failed to create broker", zap.Error(err))

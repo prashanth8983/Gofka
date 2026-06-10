@@ -20,6 +20,7 @@ import (
 	"github.com/prashanth8983/gofka/pkg/compression"
 	"github.com/prashanth8983/gofka/pkg/crc"
 	"github.com/prashanth8983/gofka/pkg/health"
+	"github.com/prashanth8983/gofka/pkg/kafkabridge"
 	"github.com/prashanth8983/gofka/pkg/kraft"
 	"github.com/prashanth8983/gofka/pkg/log"
 	"github.com/prashanth8983/gofka/pkg/logger"
@@ -32,6 +33,7 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/protobuf/proto"
 )
 
 // Broker handles message processing and storage.
@@ -57,7 +59,12 @@ type Broker struct {
 	metricsServer            *http.Server
 	producerState            *producerStateManager
 	controller               *controllerState
+	txnCoordinator           *txnCoordinator
+	txnPartitions            *txnPartitionTracker
 	serverTLS                *tls.Config
+	kafkaServer              *kafkabridge.Server
+	kafkaAddr                string
+	remoteStorage            log.RemoteStorage
 	// clientTLS secures outbound inter-broker connections when TLS is
 	// enabled (nil otherwise). It must be set before NewReplicaManager(b)
 	// is called, because the ReplicaManager's BrokerClient captures it.
@@ -70,6 +77,7 @@ type Broker struct {
 	raftAddr                 string
 	raftDir                  string
 	nodeID                   string
+	rack                     string
 	minInsyncReplicas        int32
 	defaultAcks              int32
 	defaultTimeoutMs         int32
@@ -84,6 +92,13 @@ type Config struct {
 	LogDir   string
 	RaftAddr string
 	RaftDir  string
+
+	// Rack identifies the broker's failure domain (datacenter rack,
+	// availability zone). When set on more than one distinct value across the
+	// cluster, topic placement spreads each partition's replicas across racks
+	// and rack-aware consumers may fetch from a same-rack follower. Empty
+	// means "no rack" (the pre-rack behavior).
+	Rack string
 
 	// MinInsyncReplicas is the minimum ISR size required for acks=all
 	// produces to succeed.
@@ -103,6 +118,14 @@ type Config struct {
 	// (bytes/sec, 0 = unlimited).
 	ProduceByteRate int64
 	FetchByteRate   int64
+
+	// KafkaAddr, when non-empty, starts a Kafka wire-protocol listener so
+	// real Kafka clients can produce/consume against this broker.
+	KafkaAddr string
+
+	// RemoteStorageDir, when non-empty, enables the tiered-storage remote
+	// tier (filesystem-backed) for topics with remote.storage.enable=true.
+	RemoteStorageDir string
 }
 
 // NewBroker creates a new Broker instance with default configuration.
@@ -155,6 +178,7 @@ func NewBrokerWithConfig(cfg *Config) (*Broker, error) {
 		raftAddr:                 raftAddr,
 		raftDir:                  raftDir,
 		nodeID:                   nodeID,
+		rack:                     cfg.Rack,
 		minInsyncReplicas:        1,    // Default: at least 1 replica (leader) must ack
 		defaultAcks:              1,    // Default: wait for leader ack only
 		defaultTimeoutMs:         5000, // Default: 5 second timeout
@@ -165,6 +189,8 @@ func NewBrokerWithConfig(cfg *Config) (*Broker, error) {
 		producerState:            newProducerStateManager(),
 		controller:               newControllerState(),
 	}
+	b.txnCoordinator = newTxnCoordinator(b)
+	b.txnPartitions = newTxnPartitionTracker(b)
 
 	// Apply optional configuration.
 	if cfg.MinInsyncReplicas > 0 {
@@ -205,6 +231,16 @@ func NewBrokerWithConfig(cfg *Config) (*Broker, error) {
 		b.authenticator = auth
 		logger.Info("SASL/PLAIN authentication enabled", zap.String("users_file", cfg.UsersFile))
 	}
+	if cfg.RemoteStorageDir != "" {
+		remote, err := log.NewFilesystemRemoteStorage(cfg.RemoteStorageDir)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("failed to initialize remote storage: %w", err)
+		}
+		b.remoteStorage = remote
+		logger.Info("Tiered storage enabled", zap.String("remote_dir", cfg.RemoteStorageDir))
+	}
+	b.kafkaAddr = cfg.KafkaAddr
 
 	// Extract port from addr for network server
 	// Default to 9092 if no port specified
@@ -268,6 +304,7 @@ func (b *Broker) Start(bootstrap bool, peers []string) error {
 	b.metadataStore.AddBroker(&metadata.Broker{
 		ID:   b.nodeID,
 		Addr: b.addr,
+		Rack: b.rack,
 	})
 
 	// Start core infrastructure components first (they don't depend on consensus)
@@ -323,6 +360,13 @@ func (b *Broker) Start(bootstrap bool, peers []string) error {
 
 	// Start the periodic metrics publisher.
 	b.startMetricsLoop()
+
+	// Start the Kafka wire-protocol bridge when configured.
+	if b.kafkaAddr != "" {
+		if err := b.startKafkaBridge(b.kafkaAddr); err != nil {
+			return fmt.Errorf("failed to start kafka bridge: %w", err)
+		}
+	}
 
 	logger.Info("Broker started successfully",
 		zap.String("broker_id", b.nodeID),
@@ -555,6 +599,13 @@ func (b *Broker) Stop() error {
 		}
 	}
 
+	// Stop the Kafka bridge listener
+	if b.kafkaServer != nil {
+		if err := b.kafkaServer.Close(); err != nil {
+			logger.Warn("Failed to close kafka bridge", zap.Error(err))
+		}
+	}
+
 	// Stop gRPC server
 	if b.grpcServer != nil {
 		b.grpcServer.GracefulStop()
@@ -656,6 +707,15 @@ func (b *Broker) logConfigForTopic(topic string) *log.LogConfig {
 		cfg.RetentionAge = time.Duration(ms) * time.Millisecond
 	}
 	cfg.CleanupPolicy = t.ConfigString(metadata.ConfigCleanupPolicy, cfg.CleanupPolicy)
+
+	// Tiered storage: per-topic opt-in, broker-level remote tier.
+	if b.remoteStorage != nil && t.ConfigString(metadata.ConfigRemoteStorageEnable, "false") == "true" {
+		cfg.RemoteStorage = b.remoteStorage
+		if ms := t.ConfigInt64(metadata.ConfigLocalRetentionMs, -1); ms >= 0 {
+			cfg.LocalRetentionAge = time.Duration(ms) * time.Millisecond
+		}
+		cfg.LocalRetentionBytes = t.ConfigInt64(metadata.ConfigLocalRetentionBytes, 0)
+	}
 	return cfg
 }
 
@@ -736,6 +796,33 @@ func (b *Broker) ProduceRecord(topic string, partitionID int32, key, message []b
 // consumers. The max-message-size check applies to the compressed size,
 // since that is what is stored (and replicated).
 func (b *Broker) ProduceRecordCompressed(topic string, partitionID int32, key, message []byte, codec, acks, timeoutMs int32, producerID string, sequence int64) (int64, error) {
+	return b.produceRecordInternal(topic, partitionID, key, message, codec, acks, timeoutMs, producerID, sequence, "", 0)
+}
+
+// ProduceTxnRecord produces a record as part of a transaction identified by
+// transactionalID. The producer id IS the transactional id (stable across
+// epochs); producerEpoch fences zombie producers — a produce carrying an
+// epoch older than the highest one this broker has observed for the id is
+// rejected. The produced offset is tracked in the partition's open-
+// transaction table, holding the LSO until the coordinator writes a
+// commit/abort marker (EndTxn). sequence drives the usual idempotent
+// dedup keyed by the transactional id.
+//
+// SIMPLIFICATION: the partition leader trusts that the client registered the
+// partition with the coordinator (AddPartitionsToTxn) before producing;
+// membership is not verified on the data path.
+func (b *Broker) ProduceTxnRecord(topic string, partitionID int32, key, message []byte, codec, acks, timeoutMs int32, transactionalID string, producerEpoch int32, sequence int64) (int64, error) {
+	if transactionalID == "" {
+		return 0, fmt.Errorf("transactional id cannot be empty for a transactional produce")
+	}
+	return b.produceRecordInternal(topic, partitionID, key, message, codec, acks, timeoutMs, transactionalID, sequence, transactionalID, producerEpoch)
+}
+
+// produceRecordInternal is the shared produce path. When txnID is non-empty
+// the produce is transactional: the epoch is fenced against the highest one
+// seen for the producer id and the appended offset is recorded in the open-
+// transaction table (pinning the partition's LSO).
+func (b *Broker) produceRecordInternal(topic string, partitionID int32, key, message []byte, codec, acks, timeoutMs int32, producerID string, sequence int64, txnID string, producerEpoch int32) (int64, error) {
 	if codec < int32(log.CodecNone) || codec > int32(log.CodecLZ4) {
 		return 0, fmt.Errorf("invalid compression codec: %d (must be 0-3)", codec)
 	}
@@ -785,6 +872,14 @@ func (b *Broker) ProduceRecordCompressed(topic string, partitionID int32, key, m
 		}
 	}
 
+	// Zombie fencing for transactional produces: reject epochs older than
+	// the highest one this broker has observed for the producer id.
+	if txnID != "" {
+		if err := b.producerState.checkEpoch(txnID, producerEpoch); err != nil {
+			return 0, err
+		}
+	}
+
 	// Idempotence: answer duplicates with the original offset.
 	if producerID != "" {
 		dup, dupOffset, err := b.producerState.check(producerID, topic, partitionID, sequence)
@@ -806,6 +901,14 @@ func (b *Broker) ProduceRecordCompressed(topic string, partitionID int32, key, m
 		return 0, fmt.Errorf("failed to append to log: %w", err)
 	}
 	b.replicationManager.OnLeaderAppend(topic, partitionID)
+
+	// Track transactional offsets BEFORE waiting for replication, so the LSO
+	// holds from the moment the record exists in the leader log.
+	if txnID != "" {
+		if err := b.txnPartitions.trackProduce(topic, partitionID, txnID, producerEpoch, offset); err != nil {
+			return 0, fmt.Errorf("failed to track transactional produce: %w", err)
+		}
+	}
 
 	if acks == -1 {
 		timeout := time.Duration(timeoutMs) * time.Millisecond
@@ -892,44 +995,89 @@ func (b *Broker) ConsumeMessage(topic string, partition int32, offset int64) ([]
 // ConsumeBatch reads up to maxBytes of committed messages starting at
 // offset. Returns the message values, the partition high-watermark, and an
 // error. An offset at or past the HW returns an empty batch (not an error).
-// Offsets removed by compaction are skipped.
+// Offsets removed by compaction are skipped, as are transaction control
+// records (commit/abort markers). Equivalent to ConsumeBatchIsolation with
+// read_uncommitted isolation.
 func (b *Broker) ConsumeBatch(topic string, partition int32, offset int64, maxBytes int64) ([][]byte, int64, error) {
+	messages, hw, _, err := b.ConsumeBatchIsolation(topic, partition, offset, maxBytes, false)
+	return messages, hw, err
+}
+
+// ConsumeBatchIsolation reads up to maxBytes of messages starting at offset
+// under the requested isolation level. Returns the message values, the
+// partition high-watermark, and the last stable offset (always computed).
+//
+//   - read_uncommitted (readCommitted=false): reads up to the HW, skipping
+//     only transaction control records (they are broker-internal).
+//   - read_committed (readCommitted=true): reads up to the LSO (so data of
+//     open transactions is invisible) and additionally skips offsets that
+//     belong to aborted transactions.
+func (b *Broker) ConsumeBatchIsolation(topic string, partition int32, offset int64, maxBytes int64, readCommitted bool) ([][]byte, int64, int64, error) {
+	messages, hw, lso, _, err := b.ConsumeBatchIsolationNext(topic, partition, offset, maxBytes, readCommitted)
+	return messages, hw, lso, err
+}
+
+// ConsumeBatchIsolationNext is ConsumeBatchIsolation that additionally
+// returns the offset the consumer should resume from: the offset after the
+// last record SCANNED (not returned), capped at the visibility limit.
+// Transaction control records and — under read_committed — records of
+// aborted transactions are filtered out of the batch but still occupy
+// offsets, so the resume offset can exceed offset + len(messages); a
+// consumer advancing by message count alone would re-fetch (and re-deliver)
+// the trailing records of every batch that contains filtered offsets.
+func (b *Broker) ConsumeBatchIsolationNext(topic string, partition int32, offset int64, maxBytes int64, readCommitted bool) ([][]byte, int64, int64, int64, error) {
 	plog, err := b.getOrCreateLogForPartition(topic, partition)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to get or create log: %w", err)
+		return nil, 0, 0, offset, fmt.Errorf("failed to get or create log: %w", err)
 	}
 
 	hw := b.replicationManager.GetHighWatermark(topic, partition)
-	if offset >= hw {
-		return nil, hw, nil
+	lso := b.txnPartitions.lastStableOffset(topic, partition, hw)
+	limit := hw
+	var aborted map[int64]bool
+	if readCommitted {
+		limit = lso
+		aborted = b.txnPartitions.abortedSnapshot(topic, partition)
+	}
+	if offset >= limit {
+		return nil, hw, lso, offset, nil
 	}
 	if maxBytes <= 0 {
 		maxBytes = 1024 * 1024
 	}
 
-	// Read whole envelopes so each record's true offset is known (compaction
-	// leaves holes), then return only values of records below the HW.
+	// Read whole envelopes so each record's true offset and attrs are known
+	// (compaction leaves holes; the attrs byte flags control records), then
+	// return only values of data records below the visibility limit.
 	envelopes, _, err := plog.ReadBatch(offset, maxBytes)
 	if err != nil {
-		return nil, hw, err
+		return nil, hw, lso, offset, err
 	}
 	var messages [][]byte
+	next := offset
 	for _, env := range envelopes {
 		recOffset, attrs, _, value, derr := log.DecodeRecordWithAttrs(env)
 		if derr != nil {
-			return messages, hw, fmt.Errorf("corrupt record while consuming %s-%d: %w", topic, partition, derr)
+			return messages, hw, lso, next, fmt.Errorf("corrupt record while consuming %s-%d: %w", topic, partition, derr)
 		}
-		if recOffset >= hw {
+		if recOffset >= limit {
 			break
+		}
+		next = recOffset + 1
+		if log.IsControl(attrs) {
+			continue // txn markers never surface to consumers
+		}
+		if readCommitted && aborted[recOffset] {
+			continue // record belongs to an aborted transaction
 		}
 		value, derr = decompressValue(value, attrs)
 		if derr != nil {
-			return messages, hw, fmt.Errorf("while consuming %s-%d offset %d: %w", topic, partition, recOffset, derr)
+			return messages, hw, lso, next, fmt.Errorf("while consuming %s-%d offset %d: %w", topic, partition, recOffset, derr)
 		}
 		messages = append(messages, value)
 		metrics.RecordConsumedMessage(topic, partition, "", len(value))
 	}
-	return messages, hw, nil
+	return messages, hw, lso, next, nil
 }
 
 // GetBrokers returns broker metadata for network interface
@@ -940,6 +1088,7 @@ func (b *Broker) GetBrokers() []network.BrokerMetadata {
 		result[i] = network.BrokerMetadata{
 			ID:   broker.ID,
 			Addr: broker.Addr,
+			Rack: broker.Rack,
 		}
 	}
 	return result
@@ -1034,16 +1183,149 @@ func (b *Broker) CreateTopicWithReplication(topicName string, numPartitions, rep
 	return nil
 }
 
+// CreateTopicWithConfig is CreateTopicWithReplication with per-topic config
+// overrides (validated via metadata.ValidateTopicConfig). The config is set
+// on the Topic before the Raft apply so every broker observes it. When this
+// broker is not the controller the request is forwarded to the controller's
+// CLIENT port over the wire protocol (the gRPC CreateTopic forward path does
+// not carry config), so the controller applies the config itself.
+func (b *Broker) CreateTopicWithConfig(topicName string, numPartitions, replicationFactor int32, config map[string]string) error {
+	if err := metadata.ValidateTopicConfig(config); err != nil {
+		return err
+	}
+	if len(config) == 0 {
+		return b.CreateTopicWithReplication(topicName, numPartitions, replicationFactor)
+	}
+	if topicName == "" {
+		return fmt.Errorf("topic name cannot be empty")
+	}
+	if numPartitions < 1 {
+		numPartitions = 1
+	}
+	if replicationFactor < 1 {
+		replicationFactor = 1
+	}
+	if _, exists := b.metadataStore.GetTopic(topicName); exists {
+		return nil // idempotent
+	}
+
+	// Standalone mode (no consensus or no leader yet): apply locally.
+	if b.consensus == nil || string(b.consensus.GetLeader()) == "" {
+		topic, partitions := b.placeTopic(topicName, numPartitions, replicationFactor)
+		topic.Config = config
+		b.metadataStore.AddTopic(topic)
+		for _, p := range partitions {
+			b.metadataStore.AddPartition(p)
+			if p.Leader == b.nodeID {
+				if _, err := b.getOrCreateLogForPartition(topicName, p.ID); err != nil {
+					return fmt.Errorf("failed to create log for topic %s partition %d: %w", topicName, p.ID, err)
+				}
+			}
+		}
+		b.replicationManager.Reconcile()
+		return nil
+	}
+
+	if !b.consensus.IsLeader() {
+		// Forward to the controller over the client wire protocol: its
+		// network server routes the request back into CreateTopicWithConfig
+		// on the controller, preserving the config map.
+		return b.forwardCreateTopicWithConfig(topicName, numPartitions, replicationFactor, config)
+	}
+
+	topic, partitions := b.placeTopic(topicName, numPartitions, replicationFactor)
+	topic.Config = config
+
+	topicCmd, err := metadata.NewCommand("add_topic", topic)
+	if err != nil {
+		return err
+	}
+	if err := b.consensus.Apply(topicCmd.ToBytes()); err != nil {
+		return fmt.Errorf("failed to replicate topic creation: %w", err)
+	}
+	for _, p := range partitions {
+		cmd, err := metadata.NewCommand("add_partition", p)
+		if err != nil {
+			return err
+		}
+		if err := b.consensus.Apply(cmd.ToBytes()); err != nil {
+			return fmt.Errorf("failed to replicate partition creation: %w", err)
+		}
+	}
+	return nil
+}
+
+// forwardCreateTopicWithConfig sends a config-carrying CreateTopicRequest to
+// the controller's client port (derived from the gRPC-port convention:
+// client = gRPC - 1000) over the length-prefixed protobuf wire protocol.
+func (b *Broker) forwardCreateTopicWithConfig(topicName string, numPartitions, replicationFactor int32, config map[string]string) error {
+	grpcAddr := b.controllerGRPCAddr()
+	if grpcAddr == "" {
+		return fmt.Errorf("no controller available to create topic %s", topicName)
+	}
+	host, port, ok := splitHostPort(grpcAddr)
+	if !ok || port-1000 <= 0 {
+		return fmt.Errorf("cannot derive controller client address from %s", grpcAddr)
+	}
+	clientAddr := fmt.Sprintf("%s:%d", host, port-1000)
+
+	conn, err := net.DialTimeout("tcp", clientAddr, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("failed to connect to controller %s: %w", clientAddr, err)
+	}
+	defer conn.Close()
+
+	reqBuf, err := proto.Marshal(&gofkav1.Request{
+		Value: &gofkav1.Request_CreateTopicRequest{
+			CreateTopicRequest: &gofkav1.CreateTopicRequest{
+				TopicName:         topicName,
+				NumPartitions:     numPartitions,
+				ReplicationFactor: replicationFactor,
+				Config:            config,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	conn.SetDeadline(deadline)
+	if err := binary.Write(conn, binary.BigEndian, uint32(len(reqBuf))); err != nil {
+		return fmt.Errorf("failed to forward create-topic request: %w", err)
+	}
+	if _, err := conn.Write(reqBuf); err != nil {
+		return fmt.Errorf("failed to forward create-topic request: %w", err)
+	}
+
+	lenBuf := make([]byte, 4)
+	if _, err := io.ReadFull(conn, lenBuf); err != nil {
+		return fmt.Errorf("failed to read create-topic response: %w", err)
+	}
+	respBuf := make([]byte, binary.BigEndian.Uint32(lenBuf))
+	if _, err := io.ReadFull(conn, respBuf); err != nil {
+		return fmt.Errorf("failed to read create-topic response: %w", err)
+	}
+	resp := &gofkav1.Response{}
+	if err := proto.Unmarshal(respBuf, resp); err != nil {
+		return fmt.Errorf("failed to unmarshal create-topic response: %w", err)
+	}
+	ctResp, ok2 := resp.Value.(*gofkav1.Response_CreateTopicResponse)
+	if !ok2 {
+		return fmt.Errorf("unexpected response type %T forwarding create topic", resp.Value)
+	}
+	if !ctResp.CreateTopicResponse.Success {
+		return fmt.Errorf("create topic with config failed: %s", ctResp.CreateTopicResponse.Message)
+	}
+	return nil
+}
+
 // placeTopic computes the replica assignment for a new topic over the
 // currently registered brokers, capping the replication factor at the
-// cluster size.
+// cluster size. When brokers span more than one distinct rack, the broker
+// ordering alternates racks so consecutive replicas of every partition land
+// on different racks (Kafka-style rack-aware placement).
 func (b *Broker) placeTopic(topicName string, numPartitions, replicationFactor int32) (*metadata.Topic, []*metadata.Partition) {
-	brokers := b.metadataStore.GetBrokers()
-	brokerIDs := make([]string, 0, len(brokers))
-	for _, br := range brokers {
-		brokerIDs = append(brokerIDs, br.ID)
-	}
-	sort.Strings(brokerIDs)
+	brokerIDs := rackAlternatingBrokerOrder(b.metadataStore.GetBrokers())
 	if len(brokerIDs) == 0 {
 		brokerIDs = []string{b.nodeID}
 	}
@@ -1056,12 +1338,62 @@ func (b *Broker) placeTopic(topicName string, numPartitions, replicationFactor i
 		NumPartitions:     numPartitions,
 		ReplicationFactor: replicationFactor,
 	}
+	return topic, assignPartitionReplicas(topicName, numPartitions, replicationFactor, brokerIDs)
+}
 
+// rackAlternatingBrokerOrder returns the broker IDs ordered for round-robin
+// replica placement. When at most one distinct rack value exists (including
+// the all-empty, rackless case) the order is simply the sorted broker IDs —
+// the historical behavior. When several racks exist, racks are sorted, broker
+// IDs are sorted within each rack, and the result interleaves them
+// rack-by-rack (rack0[0], rack1[0], ..., rack0[1], rack1[1], ...; exhausted
+// racks are skipped). With balanced racks every window of size
+// rf <= rackCount over this ring covers rf distinct racks, so consecutive
+// replicas always land on different racks; with unbalanced racks replicas are
+// still spread across racks as evenly as possible. The ordering is fully
+// deterministic.
+func rackAlternatingBrokerOrder(brokers []*metadata.Broker) []string {
+	byRack := make(map[string][]string)
+	for _, br := range brokers {
+		byRack[br.Rack] = append(byRack[br.Rack], br.ID)
+	}
+
+	if len(byRack) <= 1 {
+		ids := make([]string, 0, len(brokers))
+		for _, br := range brokers {
+			ids = append(ids, br.ID)
+		}
+		sort.Strings(ids)
+		return ids
+	}
+
+	racks := make([]string, 0, len(byRack))
+	for rack := range byRack {
+		racks = append(racks, rack)
+		sort.Strings(byRack[rack])
+	}
+	sort.Strings(racks)
+
+	ordered := make([]string, 0, len(brokers))
+	for depth := 0; len(ordered) < len(brokers); depth++ {
+		for _, rack := range racks {
+			if ids := byRack[rack]; depth < len(ids) {
+				ordered = append(ordered, ids[depth])
+			}
+		}
+	}
+	return ordered
+}
+
+// assignPartitionReplicas spreads partitions round-robin over an ordered
+// broker ring: partition i gets replicas order[i], order[i+1], ...,
+// order[i+rf-1] (mod len). Leadership rotates with the partition index.
+func assignPartitionReplicas(topicName string, numPartitions, replicationFactor int32, order []string) []*metadata.Partition {
 	partitions := make([]*metadata.Partition, 0, numPartitions)
 	for i := int32(0); i < numPartitions; i++ {
 		replicas := make([]string, 0, replicationFactor)
 		for j := int32(0); j < replicationFactor; j++ {
-			replicas = append(replicas, brokerIDs[(int(i)+int(j))%len(brokerIDs)])
+			replicas = append(replicas, order[(int(i)+int(j))%len(order)])
 		}
 		partitions = append(partitions, &metadata.Partition{
 			TopicName:   topicName,
@@ -1072,7 +1404,7 @@ func (b *Broker) placeTopic(topicName string, numPartitions, replicationFactor i
 			ISR:         append([]string(nil), replicas...),
 		})
 	}
-	return topic, partitions
+	return partitions
 }
 
 func (b *Broker) applyTopicLocally(topicName string, numPartitions, replicationFactor int32) error {

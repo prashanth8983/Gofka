@@ -15,6 +15,17 @@ type producerStateManager struct {
 	mu        sync.Mutex
 	producers map[string]*producerState
 
+	// epochs tracks the highest producer epoch seen per producer ID, for
+	// zombie fencing on the data path: a transactional produce carrying an
+	// epoch lower than the highest one this broker has observed is rejected.
+	// Epochs are learned from (a) InitProducerId served locally, (b)
+	// transactional produces, and (c) WriteTxnMarker requests; a partition
+	// leader that has seen none of these for a pid accepts any epoch
+	// (documented simplification vs Kafka, where the coordinator's
+	// bumped-epoch markers reach every partition before InitProducerId
+	// returns).
+	epochs map[string]int32
+
 	// expiry removes idle producer sessions; a producer that has been silent
 	// this long loses dedup protection (matching Kafka's
 	// producer.id.expiration.ms behavior).
@@ -45,7 +56,34 @@ func (e *errOutOfOrderSequence) Error() string {
 func newProducerStateManager() *producerStateManager {
 	return &producerStateManager{
 		producers: make(map[string]*producerState),
+		epochs:    make(map[string]int32),
 		expiry:    15 * time.Minute,
+	}
+}
+
+// checkEpoch fences zombie transactional producers at the data path: it
+// rejects an epoch lower than the highest one observed for the producer ID
+// and records a higher one. Equal epochs always pass.
+func (m *producerStateManager) checkEpoch(producerID string, epoch int32) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if current, ok := m.epochs[producerID]; ok && epoch < current {
+		return fmt.Errorf("fenced: producer epoch %d is older than current epoch %d for producer %s",
+			epoch, current, producerID)
+	} else if !ok || epoch > current {
+		m.epochs[producerID] = epoch
+	}
+	return nil
+}
+
+// observeEpoch raises the known epoch for a producer ID without validating
+// (used when the coordinator bumps an epoch or a txn marker carries one).
+func (m *producerStateManager) observeEpoch(producerID string, epoch int32) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if current, ok := m.epochs[producerID]; !ok || epoch > current {
+		m.epochs[producerID] = epoch
 	}
 }
 

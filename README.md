@@ -35,6 +35,11 @@ Every broker embeds the Raft-based controller — there is a single binary,
 - **Consumer groups** - Cooperative sticky rebalancing (survivors keep their partitions; movement-minimal, balance within 1), replicated committed offsets in an internal compacted topic, coordinator routing via FindCoordinator with transparent proxying, static membership, heartbeat-based eviction; consumers only ever read committed (below-HW) records
 - **Security** - TLS (client + inter-broker gRPC, optional mTLS), SASL/PLAIN and SCRAM-SHA-256 authentication with per-user ACLs (`produce`/`consume`/`admin` per topic pattern), per-principal produce/fetch byte-rate quotas
 - **Monitoring** - Prometheus metrics (consumer lag, under-replicated partitions, high-watermarks, Raft state) + liveness/readiness checks with real disk usage
+- **Transactions (scoped)** - A transaction coordinator on an internal compacted `__gofka_txn` topic, producer epochs with zombie fencing, commit/abort control records, last-stable-offset tracking and `read_committed` consumption — enough for exactly-once consume-transform-produce, with documented simplifications vs Kafka ([docs/transactions.md](docs/transactions.md))
+- **Kafka client compatibility (scoped)** - An optional Kafka wire-protocol listener (`--kafka.addr`) lets real Kafka clients (franz-go, librdkafka/kcat) produce and consume via direct partition assignment: Produce v3–7, Fetch v4–6, ListOffsets v1–2, Metadata v1–4, ApiVersions v0–2, InitProducerId v0–1; no Kafka-protocol consumer groups or transactions ([docs/kafka-compat.md](docs/kafka-compat.md))
+- **Tiered storage** - Per-topic opt-in (`remote.storage.enable`) offload of closed segments to a remote tier (filesystem-backed reference implementation; the `RemoteStorage` interface fits object stores), local disk bounded by `local.retention.ms`/`local.retention.bytes`, old reads served transparently from the remote tier
+- **Rack awareness + follower fetch** - `--rack` tags each broker with a failure domain; topic placement spreads each partition's replicas across racks, and consumers with `ClientRack`/`PreferClosestReplica` fetch from a same-rack in-sync follower, KIP-392 style (follower reads are capped at the follower's own high watermark)
+- **Streams & Connect (scoped)** - In-repo stream-processing DSL (`pkg/streams`: Filter/Map/SelectKey/Branch/Aggregate into changelog-backed tables) and a single-process connector runtime (`pkg/connect`: file source/sink shipped), both at-least-once ([docs/streams-connect.md](docs/streams-connect.md))
 
 ## Quick Start
 
@@ -102,6 +107,39 @@ request to any broker works.
   the normal replication loop. Note: replicas removed from the set keep their
   on-disk logs until cleaned up manually.
 
+## Kafka client compatibility
+
+`--kafka.addr=:9095` opens a second listener speaking a scoped subset of the
+Apache Kafka wire protocol, so existing Kafka clients can produce/consume
+without the Gofka client library. Cap the client's protocol version and use
+direct partition assignment (the bridge does not implement Kafka-protocol
+consumer groups — Gofka groups live on the native protocol):
+
+```go
+cl, err := kgo.NewClient(
+    kgo.SeedBrokers("localhost:9095"),
+    kgo.MaxVersions(kversion.V2_3_0()), // bridge speaks non-flexible versions only
+    kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
+        "orders": {0: kgo.NewOffset().At(0)},
+    }),
+)
+```
+
+Limitations in one line: no Kafka-protocol consumer groups or transactions, no
+flexible (tagged-field) request versions, no zstd; record headers are dropped
+and timestamps come back as `-1`. Full version matrix and details in
+[docs/kafka-compat.md](docs/kafka-compat.md).
+
+## Transactions
+
+Gofka ships a scoped transaction implementation: `InitProducerId` epochs with
+zombie fencing, a replicated coordinator state machine on the internal
+compacted `__gofka_txn` topic, commit/abort control records, last-stable-offset
+tracking and `read_committed` consumption — enough for exactly-once
+consume-transform-produce pipelines on the native protocol. The model, the EOS
+pattern and the honest list of simplifications vs Kafka are in
+[docs/transactions.md](docs/transactions.md).
+
 ## Python Client
 
 ```bash
@@ -145,15 +183,19 @@ gofka/
 │   ├── gofka-broker/      # The broker binary (embeds the Raft controller)
 │   └── gofka-passwd/      # Generates --sasl.users file entries
 ├── pkg/
-│   ├── broker/            # Core broker logic, replication, coordinator
+│   ├── broker/            # Core broker logic, replication, coordinator, txn coordinator
 │   ├── client/            # Go client (producer, consumer, admin)
+│   ├── connect/           # Connector runtime (file source/sink shipped)
+│   ├── kafkabridge/       # Kafka wire-protocol bridge (--kafka.addr)
 │   ├── kraft/             # Raft consensus
-│   ├── log/               # Segment storage, compaction, recovery
+│   ├── log/               # Segment storage, compaction, recovery, tiered storage
 │   ├── network/           # Wire protocol server
-│   └── security/          # TLS, SASL (PLAIN / SCRAM-SHA-256), ACLs
+│   ├── security/          # TLS, SASL (PLAIN / SCRAM-SHA-256), ACLs
+│   └── streams/           # Stream-processing DSL (Filter/Map/Aggregate/Table)
 ├── test/
 │   └── integration/       # Multi-broker in-process integration tests
 ├── deploy/                # Docker Compose cluster
+├── docs/                  # operations, transactions, kafka-compat, streams-connect
 └── examples/
     ├── simple-producer/
     └── simple-consumer/
@@ -174,6 +216,9 @@ gofka/
 | `--log.encoding` | `console` | `console` or `json` |
 | `--min.insync.replicas` | `1` | Min ISR size for `acks=all` produces |
 | `--default.replication.factor` | `1` | Replication factor for auto-created topics |
+| `--rack` | | Broker rack / failure domain; enables rack-aware replica placement and follower fetch |
+| `--kafka.addr` | | Kafka wire-protocol listener address (e.g. `:9095`); empty = disabled |
+| `--remote.storage.dir` | | Directory backing the tiered-storage remote tier; empty = disabled |
 | `--tls.cert` / `--tls.key` | | Enable TLS on client + gRPC listeners |
 | `--tls.ca` | | CA bundle for verifying peers (inter-broker and, with mTLS, clients) |
 | `--tls.client.auth` | `false` | Require client certificates (mTLS) |
@@ -333,18 +378,24 @@ timings and backup procedures.
 
 ## Known Limitations & Future Work
 
-- **No transactions / exactly-once consumption** — the producer is idempotent
-  (PID + sequences), but there is no transaction coordinator, so
-  consume-transform-produce pipelines are at-least-once.
+- **Transactions are scoped, not Kafka-complete** — producer id == the
+  transactional id, the data path trusts the client to register partitions
+  before producing, leader failover loses a partition's open-transaction
+  state (its LSO snaps to the HW), and commit/abort markers are not
+  ISR-waited. See [docs/transactions.md](docs/transactions.md) for the full
+  list.
+- **Kafka bridge is produce/consume only** — no Kafka-protocol consumer
+  groups or transactions, no flexible request versions, no zstd; headers are
+  dropped and timestamps are returned as `-1`
+  ([docs/kafka-compat.md](docs/kafka-compat.md)).
 - **Group membership is coordinator-local** — committed offsets are replicated
   via the internal compacted offsets topic and survive failover; live group
   membership is rebuilt by clients re-joining after a coordinator change.
 - **Reassignment does not migrate data away** — replicas removed from a
   partition's set keep their on-disk logs until cleaned up manually.
-- **No rack-aware replica placement** — replicas spread round-robin across
-  brokers without failure-domain awareness.
-- **No Kafka wire-protocol compatibility** — Gofka speaks its own protobuf
-  protocol; existing Kafka clients cannot connect directly.
+- **Streams/Connect are deliberately small** — no windowing, joins or
+  repartition topics; single-process Connect workers
+  ([docs/streams-connect.md](docs/streams-connect.md)).
 - **Offsets-partition cache on re-promotion** — a broker demoted and later
   re-promoted as coordinator for the same offsets partition serves from its
   earlier cache without replaying records replicated in between.

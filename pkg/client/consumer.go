@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,12 +42,19 @@ type Consumer struct {
 	generation int32
 	topic      string
 
-	// Partition assignment and per-partition state. All three maps are
-	// keyed by partition ID and are always updated together under c.mu.
+	// Partition assignment and per-partition state. All maps are keyed by
+	// partition ID and are always updated together under c.mu.
 	assignedPartitions []int32
 	partitionConns     map[int32]net.Conn
-	partitionLeaders   map[int32]string // partitionID -> leader addr (for reconnect)
+	partitionLeaders   map[int32]string // partitionID -> fetch target addr (for reconnect)
 	partitionOffsets   map[int32]int64  // next offset to read per partition
+	// partitionFollower marks partitions whose current fetch target is a
+	// non-leader replica (rack-local follower).
+	partitionFollower map[int32]bool
+	// partitionLeaderOnly forces leader fetches for a partition after a
+	// follower fetch failed, so a stale/dead follower never wedges
+	// consumption.
+	partitionLeaderOnly map[int32]bool
 
 	// nextPartitionIdx is the round-robin cursor into assignedPartitions.
 	// Incremented mod len after each fetch so no partition starves.
@@ -54,11 +62,20 @@ type Consumer struct {
 
 	autoCommit bool
 
+	// readCommitted, when true, fetches with isolation_level=1 so only
+	// records of committed transactions are returned.
+	readCommitted bool
+	// partitionLSO tracks the last-stable-offset reported by the broker for
+	// each assigned partition (updated on every fetch).
+	partitionLSO map[int32]int64
+
 	// Configuration
-	timeout     time.Duration
-	batchSize   int
-	PollTimeout time.Duration
-	sec         *SecurityConfig
+	timeout              time.Duration
+	batchSize            int
+	PollTimeout          time.Duration
+	sec                  *SecurityConfig
+	clientRack           string
+	preferClosestReplica bool
 
 	// Background goroutines
 	heartbeatStop chan struct{}
@@ -80,6 +97,29 @@ type ConsumerConfig struct {
 	// Security configures TLS/SASL for the consumer's direct connections to
 	// partition leaders. Nil inherits the ClusterClient's SecurityConfig.
 	Security *SecurityConfig
+
+	// ClientRack is the rack / failure domain this consumer runs in (matched
+	// against broker racks from metadata).
+	ClientRack string
+	// PreferClosestReplica enables KIP-392-style fetch-from-follower: when
+	// set (and ClientRack is non-empty), fetches for a partition go to an
+	// in-sync replica in the same rack as the consumer instead of the
+	// leader, falling back to the leader when no same-rack ISR member
+	// exists or when a follower fetch fails.
+	//
+	// Correctness note: a follower serves reads capped at its OWN high
+	// watermark, which can momentarily lag the leader's. Consumers may
+	// therefore see slightly higher fetch latency for the newest records —
+	// the same trade-off Kafka makes for KIP-392 — but never uncommitted
+	// data.
+	PreferClosestReplica bool
+
+	// ReadCommitted, when true, makes every fetch use isolation level
+	// read_committed: only records of committed transactions are returned
+	// (reads are capped at the partition's last stable offset, and records
+	// of aborted transactions are filtered out). Default false preserves
+	// the historical read_uncommitted behavior.
+	ReadCommitted bool
 }
 
 // NewConsumer creates a new Consumer instance.
@@ -115,13 +155,19 @@ func NewConsumer(clusterClient *ClusterClient, config *ConsumerConfig) *Consumer
 		autoCommit:       config.AutoCommit,
 		timeout:          config.Timeout,
 		batchSize:        config.BatchSize,
-		PollTimeout:      config.PollTimeout,
-		sec:              sec,
-		partitionConns:   make(map[int32]net.Conn),
-		partitionLeaders: make(map[int32]string),
-		partitionOffsets: make(map[int32]int64),
-		heartbeatStop:    make(chan struct{}),
-		commitStop:       make(chan struct{}),
+		PollTimeout:          config.PollTimeout,
+		sec:                  sec,
+		clientRack:           config.ClientRack,
+		preferClosestReplica: config.PreferClosestReplica,
+		readCommitted:        config.ReadCommitted,
+		partitionLSO:         make(map[int32]int64),
+		partitionConns:       make(map[int32]net.Conn),
+		partitionLeaders:     make(map[int32]string),
+		partitionOffsets:     make(map[int32]int64),
+		partitionFollower:    make(map[int32]bool),
+		partitionLeaderOnly:  make(map[int32]bool),
+		heartbeatStop:        make(chan struct{}),
+		commitStop:           make(chan struct{}),
 	}
 }
 
@@ -157,8 +203,11 @@ func (c *Consumer) Close() error {
 }
 
 // resolvePartitionLeaders looks up metadata for the subscribed topic and
-// records the leader address for each assigned partition. Must be called
-// with c.mu held.
+// records the fetch target address for each assigned partition. The target
+// is normally the partition leader; with PreferClosestReplica set it may be
+// a same-rack in-sync follower (see pickReadReplica). Partitions flagged in
+// partitionLeaderOnly (after a failed follower fetch) always resolve to the
+// leader. Must be called with c.mu held.
 func (c *Consumer) resolvePartitionLeaders() error {
 	metadataResp, err := c.clusterClient.GetMetadata([]string{c.topic})
 	if err != nil {
@@ -166,17 +215,21 @@ func (c *Consumer) resolvePartitionLeaders() error {
 	}
 
 	brokerAddrs := make(map[string]string, len(metadataResp.Brokers))
+	brokerRacks := make(map[string]string, len(metadataResp.Brokers))
 	for _, b := range metadataResp.Brokers {
 		brokerAddrs[b.Id] = b.Addr
+		brokerRacks[b.Id] = b.Rack
 	}
 
 	partitionLeaderID := make(map[int32]string)
+	partitionISR := make(map[int32][]string)
 	for _, t := range metadataResp.Topics {
 		if t.Name != c.topic {
 			continue
 		}
 		for _, part := range t.Partitions {
 			partitionLeaderID[part.Id] = part.Leader
+			partitionISR[part.Id] = part.Isr
 		}
 	}
 
@@ -185,14 +238,63 @@ func (c *Consumer) resolvePartitionLeaders() error {
 		if !ok {
 			return fmt.Errorf("partition %d not found in metadata for topic %s", p, c.topic)
 		}
-		addr, ok := brokerAddrs[leaderID]
+
+		targetID := leaderID
+		if c.preferClosestReplica && !c.partitionLeaderOnly[p] {
+			targetID = pickReadReplica(leaderID, partitionISR[p], brokerRacks, c.clientRack)
+		}
+		addr, ok := brokerAddrs[targetID]
+		if !ok && targetID != leaderID {
+			// Same-rack replica without a resolvable address — use the leader.
+			targetID = leaderID
+			addr, ok = brokerAddrs[targetID]
+		}
 		if !ok {
 			return fmt.Errorf("leader broker %s for partition %d not found in metadata", leaderID, p)
 		}
+		if old := c.partitionLeaders[p]; old != "" && old != addr {
+			// Target moved (leadership change or different replica chosen):
+			// drop the stale connection so the next fetch dials the new target.
+			if conn, cok := c.partitionConns[p]; cok {
+				conn.Close()
+				delete(c.partitionConns, p)
+			}
+		}
 		c.partitionLeaders[p] = addr
+		c.partitionFollower[p] = targetID != leaderID
 	}
 
 	return nil
+}
+
+// pickReadReplica chooses which broker a consumer should fetch a partition
+// from, KIP-392 style. Preference order:
+//
+//  1. the leader, when its rack matches clientRack (freshest data, no
+//     downside);
+//  2. the first (sorted-order deterministic) in-sync replica whose rack
+//     matches clientRack;
+//  3. the leader (no rack configured, empty ISR, or no same-rack replica).
+//
+// Only ISR members are eligible: an out-of-sync replica could be arbitrarily
+// far behind. Note that even an in-sync follower serves reads capped at its
+// OWN high watermark, which can lag the leader's slightly — the same
+// trade-off Kafka makes for fetch-from-follower.
+func pickReadReplica(leader string, isr []string, brokerRacks map[string]string, clientRack string) string {
+	if clientRack == "" {
+		return leader
+	}
+	if brokerRacks[leader] == clientRack {
+		return leader
+	}
+	candidates := append([]string(nil), isr...)
+	sort.Strings(candidates)
+	for _, id := range candidates {
+		if id != leader && brokerRacks[id] == clientRack {
+			return id
+		}
+	}
+	return leader
 }
 
 // connForPartition returns a cached connection to the leader of the given
@@ -245,6 +347,28 @@ func (c *Consumer) dropConn(partition int32) {
 	if conn, ok := c.partitionConns[partition]; ok {
 		conn.Close()
 		delete(c.partitionConns, partition)
+	}
+	c.mu.Unlock()
+}
+
+// failFetchTarget handles a fetch failure on a partition's connection. The
+// cached connection is always dropped; when the failed target was a
+// rack-local follower the partition is additionally pinned to leader-only
+// fetches and its target address cleared, so the next fetch re-resolves to
+// the leader. This guarantees a stale or dead follower can never wedge
+// consumption of a partition.
+func (c *Consumer) failFetchTarget(partition int32) {
+	c.mu.Lock()
+	if conn, ok := c.partitionConns[partition]; ok {
+		conn.Close()
+		delete(c.partitionConns, partition)
+	}
+	if c.partitionFollower[partition] {
+		c.partitionFollower[partition] = false
+		c.partitionLeaderOnly[partition] = true
+		// Force re-resolution: connForPartition re-runs
+		// resolvePartitionLeaders, which now picks the leader.
+		delete(c.partitionLeaders, partition)
 	}
 	c.mu.Unlock()
 }
@@ -398,6 +522,9 @@ func (c *Consumer) applyAssignment(newPartitions []int32, fetchOffset func(parti
 		}
 		delete(c.partitionOffsets, p)
 		delete(c.partitionLeaders, p)
+		delete(c.partitionFollower, p)
+		delete(c.partitionLeaderOnly, p)
+		delete(c.partitionLSO, p)
 	}
 	// Add: start newly assigned partitions from their committed offset.
 	for _, p := range added {
@@ -511,12 +638,17 @@ func (c *Consumer) fetchPartition(partition int32) ([]Record, error) {
 		return nil, err
 	}
 
+	var isolation int32
+	if c.readCommitted {
+		isolation = 1
+	}
 	req := &gofkav1.Request{
 		Value: &gofkav1.Request_ConsumeRequest{
 			ConsumeRequest: &gofkav1.ConsumeRequest{
-				Topic:     topic,
-				Partition: partition,
-				Offset:    offset,
+				Topic:          topic,
+				Partition:      partition,
+				Offset:         offset,
+				IsolationLevel: isolation,
 			},
 		},
 	}
@@ -528,25 +660,25 @@ func (c *Consumer) fetchPartition(partition int32) ([]Record, error) {
 
 	conn.SetWriteDeadline(time.Now().Add(c.timeout))
 	if err := binary.Write(conn, binary.BigEndian, uint32(len(reqBuf))); err != nil {
-		c.dropConn(partition)
+		c.failFetchTarget(partition)
 		return nil, fmt.Errorf("write length failed for partition %d: %w", partition, err)
 	}
 	if _, err := conn.Write(reqBuf); err != nil {
-		c.dropConn(partition)
+		c.failFetchTarget(partition)
 		return nil, fmt.Errorf("write request failed for partition %d: %w", partition, err)
 	}
 
 	conn.SetReadDeadline(time.Now().Add(c.timeout))
 	lenBuf := make([]byte, 4)
 	if _, err := io.ReadFull(conn, lenBuf); err != nil {
-		c.dropConn(partition)
+		c.failFetchTarget(partition)
 		return nil, fmt.Errorf("read length failed for partition %d: %w", partition, err)
 	}
 	msgLen := binary.BigEndian.Uint32(lenBuf)
 
 	respBuf := make([]byte, msgLen)
 	if _, err := io.ReadFull(conn, respBuf); err != nil {
-		c.dropConn(partition)
+		c.failFetchTarget(partition)
 		return nil, fmt.Errorf("read response failed for partition %d: %w", partition, err)
 	}
 
@@ -560,13 +692,40 @@ func (c *Consumer) fetchPartition(partition int32) ([]Record, error) {
 		return nil, fmt.Errorf("unexpected response type: %T", resp.Value)
 	}
 
+	// Record the partition's last stable offset (first offset still held by
+	// an open transaction) so callers can observe transaction progress.
+	c.mu.Lock()
+	c.partitionLSO[partition] = consumeResp.ConsumeResponse.LastStableOffset
+	c.mu.Unlock()
+
 	msgs := consumeResp.ConsumeResponse.Messages
+
+	// The broker reports the offset to resume from: it can exceed
+	// offset + len(msgs) because transaction control records and (under
+	// read_committed) records of aborted transactions are filtered out of
+	// the batch but still occupy offsets. Older brokers report 0; fall back
+	// to counting messages.
+	nextOffset := consumeResp.ConsumeResponse.NextOffset
+	if nextOffset < offset+int64(len(msgs)) {
+		nextOffset = offset + int64(len(msgs))
+	}
+
 	if len(msgs) == 0 {
+		if nextOffset > offset {
+			// Every record in the fetched range was filtered (aborted
+			// transaction / control markers): skip past them.
+			c.mu.Lock()
+			c.partitionOffsets[partition] = nextOffset
+			c.mu.Unlock()
+		}
 		return nil, nil
 	}
 
 	records := make([]Record, len(msgs))
 	for i, m := range msgs {
+		// Best-effort per-record offset: exact when the batch contains no
+		// filtered offsets (nextOffset == offset+len), which is the common
+		// case for non-transactional topics.
 		records[i] = Record{
 			Topic:     topic,
 			Partition: partition,
@@ -576,7 +735,7 @@ func (c *Consumer) fetchPartition(partition int32) ([]Record, error) {
 	}
 
 	c.mu.Lock()
-	c.partitionOffsets[partition] = offset + int64(len(msgs))
+	c.partitionOffsets[partition] = nextOffset
 	c.mu.Unlock()
 
 	return records, nil
@@ -622,6 +781,15 @@ func (c *Consumer) GetAssignedPartitions() []int32 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return append([]int32{}, c.assignedPartitions...)
+}
+
+// LastStableOffset returns the last stable offset (first offset still held
+// by an open transaction) the broker reported for a partition on the most
+// recent fetch, or 0 if the partition has not been fetched yet.
+func (c *Consumer) LastStableOffset(partition int32) int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.partitionLSO[partition]
 }
 
 // GetPartitionOffset returns the next-to-read offset for a partition.

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Transactions / exactly-once foundations: transaction coordinator state machine replicated on the internal compacted `__gofka_txn` topic, `InitProducerId`/`AddPartitionsToTxn`/`EndTxn`/`TxnOffsetCommit` RPCs (Request/Response oneof fields 16–19), producer-epoch zombie fencing, commit/abort control records (attrs bit `0x08`), per-partition last-stable-offset tracking with `txn-state.json` sidecars, `read_committed` consumption (`ConsumeRequest.isolation_level`, `ConsumeResponse.last_stable_offset`), janitor-driven timeout aborts; documented simplifications vs Kafka in `docs/transactions.md`
+- Kafka wire-protocol bridge (`--kafka.addr`, `pkg/kafkabridge`): real Kafka clients produce/consume via direct partition assignment — Produce v3–7, Fetch v4–6, ListOffsets v1–2, Metadata v1–4, ApiVersions v0–2 with KIP-511 fallback, InitProducerId v0–1; gzip/snappy/lz4 produce decompression; no Kafka-protocol groups, transactions, flexible versions or zstd
+- Tiered storage (`--remote.storage.dir`, `pkg/log/tiered.go`): per-topic opt-in (`remote.storage.enable`, `local.retention.ms`, `local.retention.bytes`), closed segments uploaded to a `RemoteStorage` tier (filesystem reference implementation with crash-safe sidecar-last uploads), local retention reclaims uploaded segments, total retention prunes the remote tier, reads below the local base offset served from an LRU-bounded fetch cache; compacted topics excluded
+- Rack-aware replica placement (`--rack`): multi-rack clusters interleave replica assignment rack-by-rack so consecutive replicas land on different racks; follower fetch (KIP-392 style) via consumer `ClientRack` + `PreferClosestReplica`, capped at the follower's own high watermark
+- Streams runtime (`pkg/streams`): topology builder (Stream/Filter/Map/SelectKey/Branch/To/ForEach/Aggregate), changelog-backed in-memory tables with replay restore, at-least-once processing with configurable error handling
+- Connect runtime (`pkg/connect`): single-process worker hosting source/sink connectors, source positions persisted to `__gofka_connect_offsets` (last-write-wins replay + `Restore`), sink offsets via consumer-group commits after `Put`+`Flush`; file source/sink connectors included
+- Go client: keyed produce (`Producer.ProduceWithKey`, key-hash partition routing) and `CreateTopicWithConfig` (per-topic configs at creation, e.g. `cleanup.policy`, `remote.storage.enable`)
+- Test dependency: `github.com/twmb/franz-go` (+ `kmsg`, `kversion`) for end-to-end Kafka-bridge tests with a real Kafka client (used in tests only)
+
 ## [1.0.0-rc1] - 2026-06-10
 
 First release-candidate of the production-grade rewrite. **Breaking: the

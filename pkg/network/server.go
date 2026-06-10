@@ -75,10 +75,33 @@ type Broker interface {
 	// 3=lz4); the broker stores the compressed bytes and decompresses when
 	// serving consumers.
 	ProduceRecordCompressed(topic string, partition int32, key, message []byte, codec, acks, timeoutMs int32, producerID string, sequence int64) (int64, error)
+	// ProduceTxnRecord is ProduceRecordCompressed for a record produced
+	// inside a transaction: transactionalID names the transaction (and is
+	// the producer id for sequence dedup), producerEpoch fences zombie
+	// producers.
+	ProduceTxnRecord(topic string, partition int32, key, message []byte, codec, acks, timeoutMs int32, transactionalID string, producerEpoch int32, sequence int64) (int64, error)
 	ConsumeMessage(topic string, partition int32, offset int64) ([]byte, error)
 	// ConsumeBatch reads committed messages (never past the high-watermark)
 	// and returns them with the partition's HW.
 	ConsumeBatch(topic string, partition int32, offset int64, maxBytes int64) ([][]byte, int64, error)
+	// ConsumeBatchIsolation is ConsumeBatch with an isolation level: under
+	// read_committed only records of committed transactions (capped at the
+	// last stable offset) are returned. Also returns the partition's LSO.
+	ConsumeBatchIsolation(topic string, partition int32, offset int64, maxBytes int64, readCommitted bool) ([][]byte, int64, int64, error)
+	// ConsumeBatchIsolationNext is ConsumeBatchIsolation that additionally
+	// returns the offset the consumer should resume from. It can exceed
+	// offset + len(messages) because transaction control records and (under
+	// read_committed) aborted records are filtered out of the batch but
+	// still occupy offsets.
+	ConsumeBatchIsolationNext(topic string, partition int32, offset int64, maxBytes int64, readCommitted bool) ([][]byte, int64, int64, int64, error)
+	// Transactions: InitProducerID starts/resumes a producer session,
+	// AddPartitionsToTxn registers partitions, TxnOffsetCommit stages a
+	// consumer-offset commit, EndTxn commits or aborts. All four route to
+	// the transactional id's coordinator broker.
+	InitProducerID(transactionalID string, timeoutMs int32) (producerID string, producerEpoch int32, err error)
+	AddPartitionsToTxn(transactionalID, producerID string, producerEpoch int32, topic string, partitions []int32) error
+	TxnOffsetCommit(transactionalID, producerID string, producerEpoch int32, groupID, topic string, partition int32, offset int64) error
+	EndTxn(transactionalID, producerID string, producerEpoch int32, committed bool) error
 	GetTopics() []string
 	// FindCoordinator returns the ID and address of the broker coordinating
 	// the given consumer group.
@@ -86,6 +109,9 @@ type Broker interface {
 	GetBrokers() []BrokerMetadata
 	GetPartitions(topicName string) []PartitionMetadata
 	CreateTopic(name string, partitions int32) error
+	// CreateTopicWithConfig creates a topic with an explicit replication
+	// factor and per-topic config overrides (validated broker-side).
+	CreateTopicWithConfig(name string, partitions, replicationFactor int32, config map[string]string) error
 	// DeleteTopic removes a topic cluster-wide (routed through the
 	// controller) and cleans up local partition logs.
 	DeleteTopic(name string) error
@@ -98,6 +124,9 @@ type Broker interface {
 type BrokerMetadata struct {
 	ID   string
 	Addr string
+	// Rack is the broker's failure domain (datacenter rack, AZ). Empty when
+	// the broker was started without a rack.
+	Rack string
 }
 
 // PartitionMetadata represents partition metadata for the interface
@@ -602,9 +631,17 @@ func (s *Server) authorize(req *gofkav1.Request, state *connState) error {
 		return check(security.OpAdmin, r.CreateTopicRequest.TopicName)
 	case *gofkav1.Request_DeleteTopicRequest:
 		return check(security.OpAdmin, r.DeleteTopicRequest.TopicName)
+	case *gofkav1.Request_AddPartitionsToTxnRequest:
+		// Registering a partition in a transaction is produce-level on the
+		// involved topic (admin is not required for transactions).
+		return check(security.OpProduce, r.AddPartitionsToTxnRequest.Topic)
 	default:
 		// Heartbeat/SyncGroup/LeaveGroup carry no topic; membership was
 		// already authorized at JoinGroup time. Metadata is world-readable.
+		// InitProducerId/EndTxn/TxnOffsetCommit require authentication (the
+		// connection gate) but no topic ACL: data access is checked at
+		// produce time, where every transactional record passes the normal
+		// OpProduce check on its topic.
 		return nil
 	}
 }
@@ -713,13 +750,29 @@ func (s *Server) handleRequest(req *gofkav1.Request) (*gofkav1.Response, error) 
 		return s.handleSyncGroupRequest(r.SyncGroupRequest)
 	case *gofkav1.Request_LeaveGroupRequest:
 		return s.handleLeaveGroupRequest(r.LeaveGroupRequest)
+	case *gofkav1.Request_InitProducerIdRequest:
+		return s.handleInitProducerIdRequest(r.InitProducerIdRequest)
+	case *gofkav1.Request_AddPartitionsToTxnRequest:
+		return s.handleAddPartitionsToTxnRequest(r.AddPartitionsToTxnRequest)
+	case *gofkav1.Request_EndTxnRequest:
+		return s.handleEndTxnRequest(r.EndTxnRequest)
+	case *gofkav1.Request_TxnOffsetCommitRequest:
+		return s.handleTxnOffsetCommitRequest(r.TxnOffsetCommitRequest)
 	default:
 		return nil, fmt.Errorf("unknown request type: %T", r)
 	}
 }
 
 func (s *Server) handleCreateTopicRequest(req *gofkav1.CreateTopicRequest) (*gofkav1.Response, error) {
-	err := s.broker.CreateTopic(req.TopicName, req.NumPartitions)
+	// A request carrying per-topic config (or an explicit replication factor
+	// alongside it) goes through the config-aware path; the plain path is
+	// unchanged for old clients.
+	var err error
+	if len(req.Config) > 0 {
+		err = s.broker.CreateTopicWithConfig(req.TopicName, req.NumPartitions, req.ReplicationFactor, req.Config)
+	} else {
+		err = s.broker.CreateTopic(req.TopicName, req.NumPartitions)
+	}
 	if err != nil {
 		return &gofkav1.Response{
 			Value: &gofkav1.Response_CreateTopicResponse{
@@ -770,6 +823,7 @@ func (s *Server) handleMetadataRequest(req *gofkav1.MetadataRequest) (*gofkav1.R
 		brokers[i] = &gofkav1.BrokerMetadata{
 			Id:   broker.ID,
 			Addr: broker.Addr,
+			Rack: broker.Rack,
 		}
 	}
 
@@ -829,6 +883,59 @@ func (s *Server) handleFindCoordinatorRequest(req *gofkav1.FindCoordinatorReques
 	}, nil
 }
 
+// handleInitProducerIdRequest starts or resumes a producer session
+// (transactional when transactional_id is non-empty).
+func (s *Server) handleInitProducerIdRequest(req *gofkav1.InitProducerIdRequest) (*gofkav1.Response, error) {
+	resp := &gofkav1.InitProducerIdResponse{}
+	pid, epoch, err := s.broker.InitProducerID(req.TransactionalId, req.TransactionTimeoutMs)
+	if err != nil {
+		resp.Error = err.Error()
+	} else {
+		resp.ProducerId = pid
+		resp.ProducerEpoch = epoch
+	}
+	return &gofkav1.Response{
+		Value: &gofkav1.Response_InitProducerIdResponse{InitProducerIdResponse: resp},
+	}, nil
+}
+
+// handleAddPartitionsToTxnRequest registers partitions in a transaction.
+func (s *Server) handleAddPartitionsToTxnRequest(req *gofkav1.AddPartitionsToTxnRequest) (*gofkav1.Response, error) {
+	resp := &gofkav1.AddPartitionsToTxnResponse{Success: true}
+	if err := s.broker.AddPartitionsToTxn(req.TransactionalId, req.ProducerId, req.ProducerEpoch, req.Topic, req.Partitions); err != nil {
+		resp.Success = false
+		resp.Error = err.Error()
+	}
+	return &gofkav1.Response{
+		Value: &gofkav1.Response_AddPartitionsToTxnResponse{AddPartitionsToTxnResponse: resp},
+	}, nil
+}
+
+// handleEndTxnRequest commits or aborts a transaction.
+func (s *Server) handleEndTxnRequest(req *gofkav1.EndTxnRequest) (*gofkav1.Response, error) {
+	resp := &gofkav1.EndTxnResponse{Success: true}
+	if err := s.broker.EndTxn(req.TransactionalId, req.ProducerId, req.ProducerEpoch, req.Committed); err != nil {
+		resp.Success = false
+		resp.Error = err.Error()
+	}
+	return &gofkav1.Response{
+		Value: &gofkav1.Response_EndTxnResponse{EndTxnResponse: resp},
+	}, nil
+}
+
+// handleTxnOffsetCommitRequest stages a consumer-offset commit inside a
+// transaction.
+func (s *Server) handleTxnOffsetCommitRequest(req *gofkav1.TxnOffsetCommitRequest) (*gofkav1.Response, error) {
+	resp := &gofkav1.TxnOffsetCommitResponse{Success: true}
+	if err := s.broker.TxnOffsetCommit(req.TransactionalId, req.ProducerId, req.ProducerEpoch, req.GroupId, req.Topic, req.Partition, req.Offset); err != nil {
+		resp.Success = false
+		resp.Error = err.Error()
+	}
+	return &gofkav1.Response{
+		Value: &gofkav1.Response_TxnOffsetCommitResponse{TxnOffsetCommitResponse: resp},
+	}, nil
+}
+
 func (s *Server) handleProduceRequest(req *gofkav1.ProduceRequest) (*gofkav1.Response, error) {
 	produceErr := func(err error) (*gofkav1.Response, error) {
 		return &gofkav1.Response{
@@ -841,6 +948,25 @@ func (s *Server) handleProduceRequest(req *gofkav1.ProduceRequest) (*gofkav1.Res
 		}, nil
 	}
 
+	// A non-empty transactional_id marks this produce as part of a
+	// transaction: the record is routed through the transactional produce
+	// path (epoch fencing + open-transaction tracking, with the
+	// transactional id doubling as the idempotence producer id).
+	produceOne := func(key, value []byte, seq int64) (int64, error) {
+		if req.TransactionalId != "" {
+			return s.broker.ProduceTxnRecord(
+				req.Topic, req.Partition, key, value,
+				req.CompressionCodec, req.Acks, req.TimeoutMs,
+				req.TransactionalId, req.ProducerEpoch, seq,
+			)
+		}
+		return s.broker.ProduceRecordCompressed(
+			req.Topic, req.Partition, key, value,
+			req.CompressionCodec, req.Acks, req.TimeoutMs,
+			req.ProducerId, seq,
+		)
+	}
+
 	var lastOffset int64
 	seq := req.BaseSequence
 	// CompressionCodec applies to every message VALUE in the request: the
@@ -848,11 +974,7 @@ func (s *Server) handleProduceRequest(req *gofkav1.ProduceRequest) (*gofkav1.Res
 	// codec recorded in the record envelope's attrs byte.
 	// Keyed records (Records) take precedence over legacy raw Messages.
 	for _, rec := range req.Records {
-		offset, err := s.broker.ProduceRecordCompressed(
-			req.Topic, req.Partition, rec.Key, rec.Value,
-			req.CompressionCodec, req.Acks, req.TimeoutMs,
-			req.ProducerId, seq,
-		)
+		offset, err := produceOne(rec.Key, rec.Value, seq)
 		if err != nil {
 			return produceErr(err)
 		}
@@ -860,11 +982,7 @@ func (s *Server) handleProduceRequest(req *gofkav1.ProduceRequest) (*gofkav1.Res
 		seq++
 	}
 	for _, msg := range req.Messages {
-		offset, err := s.broker.ProduceRecordCompressed(
-			req.Topic, req.Partition, nil, msg,
-			req.CompressionCodec, req.Acks, req.TimeoutMs,
-			req.ProducerId, seq,
-		)
+		offset, err := produceOne(nil, msg, seq)
 		if err != nil {
 			return produceErr(err)
 		}
@@ -886,8 +1004,11 @@ func (s *Server) handleProduceRequest(req *gofkav1.ProduceRequest) (*gofkav1.Res
 }
 
 func (s *Server) handleConsumeRequest(req *gofkav1.ConsumeRequest) (*gofkav1.Response, error) {
+	// isolation_level 1 = read_committed: serve only records of committed
+	// transactions (capped at the last stable offset). 0 = read_uncommitted.
+	readCommitted := req.IsolationLevel == 1
 	consumeOnce := func() (*gofkav1.Response, error) {
-		msgs, hw, err := s.broker.ConsumeBatch(req.Topic, req.Partition, req.Offset, req.MaxBytes)
+		msgs, hw, lso, next, err := s.broker.ConsumeBatchIsolationNext(req.Topic, req.Partition, req.Offset, req.MaxBytes, readCommitted)
 		if err != nil {
 			errStr := err.Error()
 			// Offsets that don't exist yet are an empty response, not an error.
@@ -895,8 +1016,10 @@ func (s *Server) handleConsumeRequest(req *gofkav1.ConsumeRequest) (*gofkav1.Res
 				return &gofkav1.Response{
 					Value: &gofkav1.Response_ConsumeResponse{
 						ConsumeResponse: &gofkav1.ConsumeResponse{
-							Messages:      [][]byte{},
-							HighWatermark: hw,
+							Messages:         [][]byte{},
+							HighWatermark:    hw,
+							LastStableOffset: lso,
+							NextOffset:       req.Offset,
 						},
 					},
 				}, nil
@@ -907,8 +1030,10 @@ func (s *Server) handleConsumeRequest(req *gofkav1.ConsumeRequest) (*gofkav1.Res
 		return &gofkav1.Response{
 			Value: &gofkav1.Response_ConsumeResponse{
 				ConsumeResponse: &gofkav1.ConsumeResponse{
-					Messages:      msgs,
-					HighWatermark: hw,
+					Messages:         msgs,
+					HighWatermark:    hw,
+					LastStableOffset: lso,
+					NextOffset:       next,
 				},
 			},
 		}, nil

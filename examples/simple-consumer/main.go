@@ -13,12 +13,14 @@ func main() {
 	var brokerAddr string
 	var topic string
 	var groupID string
+	var rack string
 	var tlsCA, tlsCert, tlsKey string
 	var saslMechanism, saslUsername, saslPassword string
 
 	flag.StringVar(&brokerAddr, "broker", "localhost:9092", "Broker address")
 	flag.StringVar(&topic, "topic", "test-topic", "Topic to consume from")
 	flag.StringVar(&groupID, "group", "test-group", "Consumer group ID")
+	flag.StringVar(&rack, "rack", "", "Consumer rack: prefer fetching from an in-sync replica in this rack (fetch-from-follower)")
 	flag.StringVar(&tlsCA, "tls.ca", "", "Path to CA certificate PEM for verifying the broker (enables TLS)")
 	flag.StringVar(&tlsCert, "tls.cert", "", "Path to client certificate PEM (mutual TLS)")
 	flag.StringVar(&tlsKey, "tls.key", "", "Path to client key PEM (mutual TLS)")
@@ -47,6 +49,12 @@ func main() {
 		Timeout:     30 * time.Second,
 		BatchSize:   100,
 		PollTimeout: 500 * time.Millisecond,
+		// --rack enables KIP-392-style fetch-from-follower: partitions with
+		// an in-sync replica in the same rack are read from that replica
+		// instead of the leader (the leader is still used when it is the
+		// only same-rack option or when no same-rack replica exists).
+		ClientRack:           rack,
+		PreferClosestReplica: rack != "",
 	}
 
 	consumer := client.NewConsumer(clusterClient, config)

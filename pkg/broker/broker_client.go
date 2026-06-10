@@ -354,6 +354,144 @@ func (bc *BrokerClient) LeaveGroupOnBroker(brokerAddr, groupID, memberID string)
 	return nil
 }
 
+// ---------------------------------------------------------------------------
+// Transaction proxying: txn-scoped requests received by a broker that does
+// not coordinate the transactional id are forwarded to its coordinator, and
+// the coordinator pushes commit/abort markers to partition leaders with
+// WriteTxnMarkerOnBroker. As with group proxying, the receiving side never
+// re-proxies, so forwarding cannot loop.
+// ---------------------------------------------------------------------------
+
+// InitProducerIdOnBroker forwards InitProducerId to the txn coordinator.
+func (bc *BrokerClient) InitProducerIdOnBroker(brokerAddr, transactionalID string, timeoutMs int32) (string, int32, error) {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to connect to txn coordinator: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.InitProducerId(ctx, &gofkav1.InitProducerIdRequest{
+		TransactionalId:      transactionalID,
+		TransactionTimeoutMs: timeoutMs,
+	})
+	if err != nil {
+		return "", 0, fmt.Errorf("init producer id RPC failed: %w", err)
+	}
+	if resp.Error != "" {
+		return "", 0, fmt.Errorf("init producer id failed on coordinator: %s", resp.Error)
+	}
+	return resp.ProducerId, resp.ProducerEpoch, nil
+}
+
+// AddPartitionsToTxnOnBroker forwards AddPartitionsToTxn to the coordinator.
+func (bc *BrokerClient) AddPartitionsToTxnOnBroker(brokerAddr, transactionalID, producerID string, producerEpoch int32, topic string, partitions []int32) error {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to txn coordinator: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.AddPartitionsToTxn(ctx, &gofkav1.AddPartitionsToTxnRequest{
+		TransactionalId: transactionalID,
+		ProducerId:      producerID,
+		ProducerEpoch:   producerEpoch,
+		Topic:           topic,
+		Partitions:      partitions,
+	})
+	if err != nil {
+		return fmt.Errorf("add partitions to txn RPC failed: %w", err)
+	}
+	if !resp.Success {
+		return fmt.Errorf("add partitions to txn failed on coordinator: %s", resp.Error)
+	}
+	return nil
+}
+
+// TxnOffsetCommitOnBroker forwards a staged offset commit to the coordinator.
+func (bc *BrokerClient) TxnOffsetCommitOnBroker(brokerAddr, transactionalID, producerID string, producerEpoch int32, groupID, topic string, partition int32, offset int64) error {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to txn coordinator: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.TxnOffsetCommit(ctx, &gofkav1.TxnOffsetCommitRequest{
+		TransactionalId: transactionalID,
+		ProducerId:      producerID,
+		ProducerEpoch:   producerEpoch,
+		GroupId:         groupID,
+		Topic:           topic,
+		Partition:       partition,
+		Offset:          offset,
+	})
+	if err != nil {
+		return fmt.Errorf("txn offset commit RPC failed: %w", err)
+	}
+	if !resp.Success {
+		return fmt.Errorf("txn offset commit failed on coordinator: %s", resp.Error)
+	}
+	return nil
+}
+
+// EndTxnOnBroker forwards EndTxn to the coordinator.
+func (bc *BrokerClient) EndTxnOnBroker(brokerAddr, transactionalID, producerID string, producerEpoch int32, committed bool) error {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to txn coordinator: %w", err)
+	}
+
+	// EndTxn fans out marker writes; give it a generous deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	resp, err := client.EndTxn(ctx, &gofkav1.EndTxnRequest{
+		TransactionalId: transactionalID,
+		ProducerId:      producerID,
+		ProducerEpoch:   producerEpoch,
+		Committed:       committed,
+	})
+	if err != nil {
+		return fmt.Errorf("end txn RPC failed: %w", err)
+	}
+	if !resp.Success {
+		return fmt.Errorf("end txn failed on coordinator: %s", resp.Error)
+	}
+	return nil
+}
+
+// WriteTxnMarkerOnBroker asks a partition leader to append a commit/abort
+// control record (sent by the transaction coordinator during EndTxn).
+func (bc *BrokerClient) WriteTxnMarkerOnBroker(brokerAddr, topic string, partition int32, producerID string, producerEpoch int32, committed bool) error {
+	client, err := bc.client(brokerAddr)
+	if err != nil {
+		return fmt.Errorf("failed to connect to partition leader: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	resp, err := client.WriteTxnMarker(ctx, &gofkav1.WriteTxnMarkerRequest{
+		Topic:         topic,
+		Partition:     partition,
+		ProducerId:    producerID,
+		ProducerEpoch: producerEpoch,
+		Committed:     committed,
+	})
+	if err != nil {
+		return fmt.Errorf("write txn marker RPC failed: %w", err)
+	}
+	if !resp.Success {
+		return fmt.Errorf("write txn marker failed on leader: %s", resp.Error)
+	}
+	return nil
+}
+
 // SendHeartbeatToLeader sends a heartbeat to the leader
 func (bc *BrokerClient) SendHeartbeatToLeader(brokerAddr, replicaID, topic string, partition int32, currentOffset int64) (*gofkav1.ReplicaHeartbeatResponse, error) {
 	bc.mu.RLock()
