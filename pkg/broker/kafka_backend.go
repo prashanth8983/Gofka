@@ -9,6 +9,7 @@ import (
 
 	"github.com/prashanth8983/gofka/pkg/kafkabridge"
 	logpkg "github.com/prashanth8983/gofka/pkg/log"
+	"github.com/prashanth8983/gofka/pkg/metadata"
 	"github.com/prashanth8983/gofka/pkg/logger"
 	"go.uber.org/zap"
 )
@@ -145,4 +146,142 @@ func (b *Broker) startKafkaBridge(addr string) error {
 		}
 	}()
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// BatchBackend: Kafka-wire batch passthrough (zero re-encode).
+//
+// Produce: the raw v2 record batch (CRC already validated by the bridge) is
+// stored verbatim as ONE batch envelope spanning RecordCount offsets; the
+// base offset is stamped into the wire bytes inside the log lock, exploiting
+// that Kafka's batch CRC excludes the baseOffset field. Fetch: stored wire
+// batches are returned as byte ranges; runs of non-Kafka records (native
+// producers, mixed topics) are synthesized into a batch on the fly.
+// ---------------------------------------------------------------------------
+
+func (a *kafkaBackend) ProduceRawBatch(topic string, partition int32, rb kafkabridge.RawBatch) (int64, error) {
+	p, ok := a.b.metadataStore.GetPartition(topic, partition)
+	if !ok {
+		return 0, kafkabridge.ErrUnknownTopicOrPartition
+	}
+	if p.Leader != a.b.nodeID {
+		return 0, fmt.Errorf("not leader for %s-%d", topic, partition)
+	}
+	if t, ok := a.b.metadataStore.GetTopic(topic); ok &&
+		t.ConfigString(metadata.ConfigCleanupPolicy, metadata.CleanupPolicyDelete) == metadata.CleanupPolicyCompact {
+		// Compaction is per-record; wire batches are opaque to it.
+		return 0, fmt.Errorf("batch produce is not supported on compacted topic %s", topic)
+	}
+
+	plog, err := a.b.getOrCreateLogForPartition(topic, partition)
+	if err != nil {
+		return 0, err
+	}
+
+	base, err := plog.AppendBatchWith(rb.RecordCount, logpkg.AttrsWithKafkaWire(0), rb.Bytes, func(base int64) {
+		kafkabridge.PatchBaseOffset(rb.Bytes, base)
+	})
+	if err != nil {
+		return 0, err
+	}
+	a.b.replicationManager.OnLeaderAppend(topic, partition)
+	return base, nil
+}
+
+func (a *kafkaBackend) FetchRawBatches(topic string, partition int32, offset int64, maxBytes int32) ([][]byte, int64, error) {
+	hw := a.b.replicationManager.GetHighWatermark(topic, partition)
+	plog := a.b.getLog(topic, partition)
+	if plog == nil {
+		return nil, 0, kafkabridge.ErrUnknownTopicOrPartition
+	}
+	if offset >= hw {
+		return nil, hw, nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = 1 << 20
+	}
+
+	envelopes, _, err := plog.ReadEnvelopesFrom(offset, int64(maxBytes))
+	if err != nil {
+		if errors.Is(err, logpkg.ErrOffsetCompacted) {
+			return nil, hw, nil
+		}
+		return nil, hw, err
+	}
+
+	var batches [][]byte
+	var total int64
+	// Plain records between wire batches accumulate here and are
+	// synthesized into one batch per run.
+	var run []kafkabridge.Record
+	flushRun := func() {
+		if len(run) > 0 {
+			b := kafkabridge.EncodeBatch(run)
+			batches = append(batches, b)
+			total += int64(len(b))
+			run = nil
+		}
+	}
+
+	for _, env := range envelopes {
+		if env.BaseOffset >= hw {
+			break
+		}
+		if len(batches) > 0 && total >= int64(maxBytes) {
+			break
+		}
+		if logpkg.IsBatch(env.Attrs) && logpkg.IsKafkaWire(env.Attrs) {
+			// A wire batch is served whole; never expose one that the ISR
+			// has not fully committed.
+			if env.BaseOffset+int64(env.Count) > hw {
+				break
+			}
+			flushRun()
+			batches = append(batches, env.Value)
+			total += int64(len(env.Value))
+			continue
+		}
+		if logpkg.IsControl(env.Attrs) {
+			continue // transaction markers are internal
+		}
+		value, derr := decompressValue(env.Value, env.Attrs)
+		if derr != nil {
+			return batches, hw, derr
+		}
+		run = append(run, kafkabridge.Record{Offset: env.BaseOffset, Key: env.Key, Value: value})
+	}
+	flushRun()
+	return batches, hw, nil
+}
+
+// logicalRecord is one consumable record after batch-envelope explosion.
+type logicalRecord struct {
+	offset int64
+	attrs  byte
+	value  []byte
+}
+
+// explodeEnvelopes flattens plain and batch envelopes into logical records.
+// Kafka-wire batch payloads are decoded (and decompressed) by the bridge
+// codec; plain records keep their attrs so callers decompress via
+// decompressValue.
+func explodeEnvelopes(envelopes []logpkg.Envelope) ([]logicalRecord, error) {
+	out := make([]logicalRecord, 0, len(envelopes))
+	for _, env := range envelopes {
+		if logpkg.IsBatch(env.Attrs) {
+			if !logpkg.IsKafkaWire(env.Attrs) {
+				return nil, fmt.Errorf("unsupported batch payload format (attrs 0x%02x)", env.Attrs)
+			}
+			recs, err := kafkabridge.DecodeBatchRecords(env.Value)
+			if err != nil {
+				return nil, fmt.Errorf("corrupt kafka batch at offset %d: %w", env.BaseOffset, err)
+			}
+			for _, r := range recs {
+				out = append(out, logicalRecord{offset: r.Offset, value: r.Value})
+			}
+			continue
+		}
+		out = append(out, logicalRecord{offset: env.BaseOffset, attrs: env.Attrs, value: env.Value})
+	}
+	return out, nil
 }

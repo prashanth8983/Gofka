@@ -1103,25 +1103,32 @@ func (b *Broker) ConsumeMessage(topic string, partition int32, offset int64) ([]
 		return nil, fmt.Errorf("offset %d out of range [, %d) (high watermark)", offset, hw)
 	}
 
-	// Read the whole envelope (not just the value) so the attrs byte — and
-	// with it the compression codec — is available.
-	envelopes, _, err := plog.ReadBatch(offset, 1)
+	// Read whole envelopes so attrs (codec, control, batch) are available;
+	// a batch envelope covering the offset is exploded to find the record.
+	envelopes, _, err := plog.ReadEnvelopesFrom(offset, 1)
 	if err != nil {
 		return nil, err
 	}
 	if len(envelopes) == 0 {
 		return nil, log.ErrOffsetCompacted
 	}
-	recOffset, attrs, _, value, err := log.DecodeRecordWithAttrs(envelopes[0])
+	records, err := explodeEnvelopes(envelopes)
 	if err != nil {
 		return nil, fmt.Errorf("corrupt record while consuming %s-%d: %w", topic, partition, err)
 	}
-	if recOffset != offset {
-		// ReadBatch skipped forward past a compaction hole.
+	var found *logicalRecord
+	for i := range records {
+		if records[i].offset == offset {
+			found = &records[i]
+			break
+		}
+	}
+	if found == nil {
+		// Skipped forward past a compaction hole.
 		return nil, log.ErrOffsetCompacted
 	}
 
-	data, err := decompressValue(value, attrs)
+	data, err := decompressValue(found.value, found.attrs)
 	if err != nil {
 		return nil, fmt.Errorf("while consuming %s-%d offset %d: %w", topic, partition, offset, err)
 	}
@@ -1185,32 +1192,36 @@ func (b *Broker) ConsumeBatchIsolationNext(topic string, partition int32, offset
 	}
 
 	// Read whole envelopes so each record's true offset and attrs are known
-	// (compaction leaves holes; the attrs byte flags control records), then
-	// return only values of data records below the visibility limit.
-	envelopes, _, err := plog.ReadBatch(offset, maxBytes)
+	// (compaction leaves holes; attrs flag control records; batch envelopes
+	// span many offsets), explode batches, then return only data records
+	// inside [offset, limit).
+	envelopes, _, err := plog.ReadEnvelopesFrom(offset, maxBytes)
 	if err != nil {
 		return nil, hw, lso, offset, err
 	}
+	records, err := explodeEnvelopes(envelopes)
+	if err != nil {
+		return nil, hw, lso, offset, fmt.Errorf("while consuming %s-%d: %w", topic, partition, err)
+	}
 	var messages [][]byte
 	next := offset
-	for _, env := range envelopes {
-		recOffset, attrs, _, value, derr := log.DecodeRecordWithAttrs(env)
-		if derr != nil {
-			return messages, hw, lso, next, fmt.Errorf("corrupt record while consuming %s-%d: %w", topic, partition, derr)
+	for _, rec := range records {
+		if rec.offset < offset {
+			continue // batch envelope started below the requested offset
 		}
-		if recOffset >= limit {
+		if rec.offset >= limit {
 			break
 		}
-		next = recOffset + 1
-		if log.IsControl(attrs) {
+		next = rec.offset + 1
+		if log.IsControl(rec.attrs) {
 			continue // txn markers never surface to consumers
 		}
-		if readCommitted && aborted[recOffset] {
+		if readCommitted && aborted[rec.offset] {
 			continue // record belongs to an aborted transaction
 		}
-		value, derr = decompressValue(value, attrs)
+		value, derr := decompressValue(rec.value, rec.attrs)
 		if derr != nil {
-			return messages, hw, lso, next, fmt.Errorf("while consuming %s-%d offset %d: %w", topic, partition, recOffset, derr)
+			return messages, hw, lso, next, fmt.Errorf("while consuming %s-%d offset %d: %w", topic, partition, rec.offset, derr)
 		}
 		messages = append(messages, value)
 		metrics.RecordConsumedMessage(topic, partition, "", len(value))
