@@ -63,7 +63,11 @@ func (l *Log) Compact() error {
 	copy(candidates, l.segments[:len(l.segments)-1])
 	l.mu.RUnlock()
 
-	// Pass 1: highest offset per key across all candidate segments.
+	// Pass 1: highest offset per key across all candidate segments. Batch
+	// envelopes are opaque to the log layer (their keys are inside the
+	// payload), so compaction refuses to run rather than silently dropping
+	// or mis-keying data. Batch appends are likewise rejected on compacted
+	// logs by AppendBatch/AppendEnvelope.
 	latest := make(map[string]int64)
 	for _, seg := range candidates {
 		envelopes, _, err := seg.ReadEnvelopes(seg.BaseOffset(), math.MaxInt64)
@@ -71,6 +75,9 @@ func (l *Log) Compact() error {
 			return fmt.Errorf("compaction key scan of %s: %w", seg.path, err)
 		}
 		for _, env := range envelopes {
+			if attrs, aerr := PeekAttrs(env); aerr == nil && IsBatch(attrs) {
+				return fmt.Errorf("log %s contains batch records: compaction does not support batch envelopes (use cleanup policy %q)", seg.path, CleanupPolicyDelete)
+			}
 			offset, key, _, err := DecodeRecord(env)
 			if err != nil {
 				return fmt.Errorf("compaction decode in %s: %w", seg.path, err)

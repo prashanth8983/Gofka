@@ -702,8 +702,9 @@ func (f *FilesystemRemoteStorage) DeleteSegment(partitionDir string, baseOffset 
 }
 
 // scanLogFileForMeta scans a segment log file (same framing as
-// Segment.scanRecords) and returns the next offset (last embedded offset + 1,
-// or baseOffset for an empty file) and the valid byte size.
+// Segment.scanRecords) and returns the next offset (the last record's
+// embedded offset + its logical span — 1 for plain records, count for batch
+// records — or baseOffset for an empty file) and the valid byte size.
 func scanLogFileForMeta(path string, baseOffset int64) (nextOffset int64, size int64, err error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -736,7 +737,11 @@ func scanLogFileForMeta(path string, baseOffset int64) (nextOffset int64, size i
 		if hdr[0] != RecordMagic {
 			break
 		}
-		lastOffset = int64(binary.BigEndian.Uint64(hdr[2:10]))
+		span, ok := spanFromHeader(hdr[:])
+		if !ok {
+			break // corrupt batch count — treat as torn tail
+		}
+		lastOffset = int64(binary.BigEndian.Uint64(hdr[2:10])) + span - 1
 		pos += 4 + msgLen
 	}
 

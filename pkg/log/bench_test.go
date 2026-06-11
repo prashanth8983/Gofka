@@ -118,6 +118,43 @@ func BenchmarkLogReadBatch(b *testing.B) {
 	}
 }
 
+// BenchmarkLogAppendBatch500 compares appending 500 x 1KB records as ONE
+// batch envelope (one lock acquisition, one pwrite, one index op) against 500
+// single-record appends. The per-record cost ratio is singles ns/op divided
+// by (batch ns/op / 500).
+func BenchmarkLogAppendBatch500(b *testing.B) {
+	const (
+		records    = 500
+		recordSize = 1024
+	)
+
+	b.Run("batch", func(b *testing.B) {
+		l := benchLog(b, 0)
+		payload := benchValue(records * recordSize) // opaque 500-record payload
+		b.SetBytes(records * recordSize)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := l.AppendBatch(records, 0, payload); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("singles", func(b *testing.B) {
+		l := benchLog(b, 0)
+		v := benchValue(recordSize)
+		b.SetBytes(records * recordSize)
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for r := 0; r < records; r++ {
+				if _, err := l.Append(v); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+}
+
 func BenchmarkRecordEncodeDecode(b *testing.B) {
 	v := benchValue(1024)
 	key := []byte("key")

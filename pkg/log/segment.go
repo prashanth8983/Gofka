@@ -165,7 +165,7 @@ func (s *Segment) recover() error {
 			return err
 		}
 		if validSize > 0 {
-			rebuild := func(embOffset int64, filePos int64, recordBytes int64) error {
+			rebuild := func(embOffset, span, filePos, recordBytes int64) error {
 				return s.index.MaybeAppend(uint32(embOffset-s.baseOffset), uint32(filePos), recordBytes)
 			}
 			if _, _, _, err := s.scanRecords(validSize, rebuild); err != nil {
@@ -178,12 +178,14 @@ func (s *Segment) recover() error {
 }
 
 // scanRecords walks the log file from the beginning up to limit, returning
-// the number of whole records, the embedded offset of the last whole record
-// (-1 if none), and the byte size they span. A record whose length prefix or
-// payload extends past limit — or whose payload is not a valid envelope —
-// terminates the scan (it is treated as the torn tail). visit, if non-nil,
-// is called for every whole record with its embedded offset.
-func (s *Segment) scanRecords(limit int64, visit func(embOffset int64, filePos int64, recordBytes int64) error) (records int64, lastOffset int64, validSize int64, err error) {
+// the number of whole records, the LAST logical offset covered by the last
+// whole record (-1 if none; for a batch record this is base+count-1), and the
+// byte size they span. A record whose length prefix or payload extends past
+// limit — or whose payload is not a valid envelope — terminates the scan (it
+// is treated as the torn tail). visit, if non-nil, is called for every whole
+// record with its embedded (base) offset and its logical offset span (1 for
+// plain records, count for batch records).
+func (s *Segment) scanRecords(limit int64, visit func(embOffset, span, filePos, recordBytes int64) error) (records int64, lastOffset int64, validSize int64, err error) {
 	var lenBuf [4]byte
 	var hdr [recordHeaderLen]byte
 	pos := int64(0)
@@ -210,13 +212,17 @@ func (s *Segment) scanRecords(limit int64, visit func(embOffset int64, filePos i
 		if hdr[0] != RecordMagic {
 			break // not an envelope — corrupt tail
 		}
+		span, ok := spanFromHeader(hdr[:])
+		if !ok {
+			break // batch record with an invalid count — corrupt tail
+		}
 		embOffset := int64(binary.BigEndian.Uint64(hdr[2:10]))
 		if visit != nil {
-			if err := visit(embOffset, pos, 4+msgLen); err != nil {
+			if err := visit(embOffset, span, pos, 4+msgLen); err != nil {
 				return 0, 0, 0, err
 			}
 		}
-		lastOffset = embOffset
+		lastOffset = embOffset + span - 1
 		pos += 4 + msgLen
 		count++
 	}
@@ -292,7 +298,13 @@ func (s *Segment) AppendKeyed(key, value []byte) (int64, error) {
 
 // AppendKeyedWithAttrs appends a keyed record with an explicit attrs byte
 // (bits 0-2 carry the value's compression codec) and returns its offset.
+// Batch attrs (bit 4) are rejected: batch records must go through
+// AppendBatch, which encodes the count in the keyLen field.
 func (s *Segment) AppendKeyedWithAttrs(key, value []byte, attrs byte) (int64, error) {
+	if IsBatch(attrs) {
+		return 0, fmt.Errorf("batch attrs (0x%02x) are not valid for single-record appends; use AppendBatch", attrs)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -301,15 +313,35 @@ func (s *Segment) AppendKeyedWithAttrs(key, value []byte, attrs byte) (int64, er
 	}
 
 	offset := s.nextOffset
-	return s.appendEnvelopeLocked(EncodeRecordWithAttrs(offset, key, value, attrs), offset)
+	return s.appendEnvelopeLocked(EncodeRecordWithAttrs(offset, key, value, attrs), offset, 1)
 }
 
-// AppendEnvelope appends a pre-encoded record envelope verbatim. The embedded
-// offset must be at least the segment's next offset; nextOffset advances to
-// embedded offset + 1 (callers enforce stricter LEO matching at the Log
-// level).
+// AppendBatch appends one BATCH envelope spanning count logical offsets
+// [base, base+count), where base is the segment's next offset. The payload is
+// opaque to the log layer. Returns the assigned base offset.
+func (s *Segment) AppendBatch(count int32, attrs byte, payload []byte) (int64, error) {
+	if count < 1 {
+		return 0, fmt.Errorf("batch record count must be >= 1, got %d", count)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.size >= s.maxSize {
+		return 0, fmt.Errorf("segment is full (size: %d, maxSize: %d)", s.size, s.maxSize)
+	}
+
+	base := s.nextOffset
+	return s.appendEnvelopeLocked(EncodeBatchRecord(base, count, attrs, payload), base, int64(count))
+}
+
+// AppendEnvelope appends a pre-encoded record envelope (plain or batch)
+// verbatim. The embedded (base) offset must be at least the segment's next
+// offset; nextOffset advances to embedded offset + span, where span is 1 for
+// plain records and the record count for batch envelopes (callers enforce
+// stricter LEO matching at the Log level).
 func (s *Segment) AppendEnvelope(envelope []byte) (int64, error) {
-	embOffset, _, _, err := DecodeRecord(envelope)
+	embOffset, span, _, err := envelopeHeader(envelope)
 	if err != nil {
 		return 0, err
 	}
@@ -324,12 +356,14 @@ func (s *Segment) AppendEnvelope(envelope []byte) (int64, error) {
 		return 0, fmt.Errorf("envelope offset %d is behind segment next offset %d", embOffset, s.nextOffset)
 	}
 
-	return s.appendEnvelopeLocked(envelope, embOffset)
+	return s.appendEnvelopeLocked(envelope, embOffset, span)
 }
 
-// appendEnvelopeLocked frames and writes an envelope whose embedded offset is
-// embOffset, then advances nextOffset to embOffset+1. Caller must hold s.mu.
-func (s *Segment) appendEnvelopeLocked(envelope []byte, embOffset int64) (int64, error) {
+// appendEnvelopeLocked frames and writes an envelope whose embedded (base)
+// offset is embOffset and which covers span logical offsets, then advances
+// nextOffset to embOffset+span. One index MaybeAppend covers the record's
+// full byte span. Caller must hold s.mu.
+func (s *Segment) appendEnvelopeLocked(envelope []byte, embOffset int64, span int64) (int64, error) {
 	frame := make([]byte, 4+len(envelope))
 	binary.BigEndian.PutUint32(frame[:4], uint32(len(envelope)))
 	copy(frame[4:], envelope)
@@ -340,7 +374,7 @@ func (s *Segment) appendEnvelopeLocked(envelope []byte, embOffset int64) (int64,
 	}
 
 	s.size += int64(len(frame))
-	s.nextOffset = embOffset + 1
+	s.nextOffset = embOffset + span
 
 	relOffset := uint32(embOffset - s.baseOffset)
 	if err := s.index.MaybeAppend(relOffset, uint32(filePos), int64(len(frame))); err != nil {
@@ -365,23 +399,36 @@ func (s *Segment) Sync() error {
 
 // Read returns the VALUE of the record stored at the given offset. Returns
 // ErrOffsetCompacted if the offset fell inside this segment's range but the
-// record was removed by compaction.
+// record was removed by compaction, and ErrInsideBatch if the offset is
+// covered by a batch envelope (single-record reads never explode batches).
 func (s *Segment) Read(offset int64) ([]byte, error) {
 	_, value, err := s.ReadRecord(offset)
 	return value, err
 }
 
 // ReadRecord returns the key and value of the record at the given offset.
+// Returns ErrInsideBatch if the offset is covered by a batch envelope
+// (including the batch's base offset).
 func (s *Segment) ReadRecord(offset int64) (key, value []byte, err error) {
 	envelope, err := s.ReadEnvelope(offset)
 	if err != nil {
 		return nil, nil, err
 	}
+	attrs, err := PeekAttrs(envelope)
+	if err != nil {
+		return nil, nil, err
+	}
+	if IsBatch(attrs) {
+		return nil, nil, fmt.Errorf("%w: offset %d", ErrInsideBatch, offset)
+	}
 	_, key, value, err = DecodeRecord(envelope)
 	return key, value, err
 }
 
-// ReadEnvelope returns the whole record envelope stored at the given offset.
+// ReadEnvelope returns the whole record envelope COVERING the given offset:
+// for an offset that falls anywhere inside a batch's [base, base+count) span
+// it returns the whole batch envelope (callers slice logically after checking
+// PeekAttrs/IsBatch).
 func (s *Segment) ReadEnvelope(offset int64) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -409,11 +456,13 @@ func (s *Segment) ReadEnvelope(offset int64) ([]byte, error) {
 	return msgBuf, nil
 }
 
-// ReadEnvelopes reads consecutive record envelopes whose embedded offsets are
-// >= startOffset, up to maxBytes of envelope payload (always returning at
-// least one record when any exists at or after startOffset). Offset holes
-// left by compaction are skipped naturally. It returns the envelopes and the
-// next offset to read (last returned embedded offset + 1).
+// ReadEnvelopes reads consecutive record envelopes starting from the record
+// COVERING startOffset (when startOffset falls inside a batch's logical span,
+// the whole batch envelope is the first result), up to maxBytes of envelope
+// payload (always returning at least one record when any exists at or after
+// startOffset). Offset holes left by compaction are skipped naturally. It
+// returns the envelopes and the next offset to read (last returned embedded
+// offset + its span).
 func (s *Segment) ReadEnvelopes(startOffset int64, maxBytes int64) ([][]byte, int64, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -427,7 +476,7 @@ func (s *Segment) ReadEnvelopes(startOffset int64, maxBytes int64) ([][]byte, in
 		target = s.baseOffset
 	}
 
-	pos, _, found, err := s.seekLocked(target)
+	pos, _, _, found, err := s.seekLocked(target)
 	if err != nil {
 		return nil, startOffset, err
 	}
@@ -458,11 +507,15 @@ func (s *Segment) ReadEnvelopes(startOffset int64, maxBytes int64) ([][]byte, in
 		if buf[0] != RecordMagic {
 			break
 		}
+		span, ok := spanFromHeader(buf)
+		if !ok {
+			break // corrupt batch count — stop before it
+		}
 		embOffset := int64(binary.BigEndian.Uint64(buf[2:10]))
 
 		envelopes = append(envelopes, buf)
 		total += msgLen
-		nextOffset = embOffset + 1
+		nextOffset = embOffset + span
 		pos += 4 + msgLen
 	}
 
@@ -470,12 +523,14 @@ func (s *Segment) ReadEnvelopes(startOffset int64, maxBytes int64) ([][]byte, in
 }
 
 // findFileOffsetLocked translates a logical offset into the byte position of
-// its record. It seeks via the sparse index, then scans forward comparing
-// embedded offsets. If the scan lands on a record with an embedded offset
-// greater than the target, the target was removed by compaction and
-// ErrOffsetCompacted is returned. Caller must hold s.mu (read or write).
+// the record COVERING it: the record whose logical span [emb, emb+span)
+// contains the target (span is 1 for plain records, count for batches). It
+// seeks via the sparse index, then scans forward comparing embedded offsets.
+// If the scan lands on a record beginning after the target, the target was
+// removed by compaction and ErrOffsetCompacted is returned. Caller must hold
+// s.mu (read or write).
 func (s *Segment) findFileOffsetLocked(offset int64) (int64, error) {
-	pos, embOffset, found, err := s.seekLocked(offset)
+	pos, embOffset, _, found, err := s.seekLocked(offset)
 	if err != nil {
 		return 0, err
 	}
@@ -488,10 +543,13 @@ func (s *Segment) findFileOffsetLocked(offset int64) (int64, error) {
 	return pos, nil
 }
 
-// seekLocked returns the file position and embedded offset of the first
-// record whose embedded offset is >= target. found is false if no such
+// seekLocked returns the file position, embedded (base) offset and logical
+// span of the first record whose span END is beyond target, i.e. the record
+// covering target ([emb, emb+span) contains it) or, failing that, the first
+// record starting after target. For plain records (span 1) this degenerates
+// to "first record with embedded offset >= target". found is false if no such
 // record exists. Caller must hold s.mu (read or write).
-func (s *Segment) seekLocked(target int64) (filePos int64, embOffset int64, found bool, err error) {
+func (s *Segment) seekLocked(target int64) (filePos int64, embOffset int64, span int64, found bool, err error) {
 	rel := int64(0)
 	if target > s.baseOffset {
 		rel = target - s.baseOffset
@@ -505,29 +563,38 @@ func (s *Segment) seekLocked(target int64) (filePos int64, embOffset int64, foun
 	var hdr [recordHeaderLen]byte
 	for pos+4 <= s.size {
 		if _, err := s.file.ReadAt(lenBuf[:], pos); err != nil {
-			return 0, 0, false, fmt.Errorf("failed to read record length at %d: %w", pos, err)
+			return 0, 0, 0, false, fmt.Errorf("failed to read record length at %d: %w", pos, err)
 		}
 		msgLen := int64(binary.BigEndian.Uint32(lenBuf[:]))
 		if msgLen < recordHeaderLen || pos+4+msgLen > s.size {
-			return 0, 0, false, fmt.Errorf("corrupt record framing at %d", pos)
+			return 0, 0, 0, false, fmt.Errorf("corrupt record framing at %d", pos)
 		}
 		if _, err := s.file.ReadAt(hdr[:], pos+4); err != nil {
-			return 0, 0, false, fmt.Errorf("failed to read record header at %d: %w", pos, err)
+			return 0, 0, 0, false, fmt.Errorf("failed to read record header at %d: %w", pos, err)
+		}
+		recSpan, ok := spanFromHeader(hdr[:])
+		if !ok {
+			return 0, 0, 0, false, fmt.Errorf("corrupt batch record count at %d", pos)
 		}
 		emb := int64(binary.BigEndian.Uint64(hdr[2:10]))
-		if emb >= target {
-			return pos, emb, true, nil
+		if emb+recSpan > target {
+			return pos, emb, recSpan, true, nil
 		}
 		pos += 4 + msgLen
 	}
 
-	return 0, 0, false, nil
+	return 0, 0, 0, false, nil
 }
 
-// TruncateTo discards all records whose embedded offset is at or above the
-// given offset. Used by followers to reconcile divergent logs after a leader
-// change. nextOffset is re-derived from the surviving records, so truncating
-// into a compaction hole lands on the last surviving record + 1.
+// TruncateTo discards all records whose logical span reaches the given
+// offset or beyond. An offset that falls INSIDE a batch's [base, base+count)
+// span truncates the WHOLE batch — the effective truncation point moves down
+// to the batch base, since the log layer never splits a batch envelope. (In
+// practice replication always truncates at batch boundaries because
+// followers replicate whole envelopes.) Used by followers to reconcile
+// divergent logs after a leader change. nextOffset is re-derived from the
+// surviving records, so truncating into a compaction hole lands on the last
+// surviving record's span end.
 func (s *Segment) TruncateTo(offset int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -540,7 +607,7 @@ func (s *Segment) TruncateTo(offset int64) error {
 	if offset <= s.baseOffset {
 		filePos = 0
 	} else {
-		pos, _, found, err := s.seekLocked(offset)
+		pos, _, _, found, err := s.seekLocked(offset)
 		if err != nil {
 			return err
 		}
@@ -563,7 +630,7 @@ func (s *Segment) TruncateTo(offset int64) error {
 	if err := s.index.Reset(); err != nil {
 		return err
 	}
-	rebuild := func(embOffset int64, pos int64, recordBytes int64) error {
+	rebuild := func(embOffset, span, pos, recordBytes int64) error {
 		return s.index.MaybeAppend(uint32(embOffset-s.baseOffset), uint32(pos), recordBytes)
 	}
 	count, lastOffset, _, err := s.scanRecords(s.size, rebuild)
@@ -654,4 +721,27 @@ func (s *Segment) trimLocked() error {
 		return fmt.Errorf("failed to trim segment padding: %w", err)
 	}
 	return nil
+}
+
+// AppendBatchWith is AppendBatch with an onBase hook invoked after the base
+// offset is assigned (under the segment lock) and before the payload is
+// encoded and written. The Kafka bridge uses it to stamp the assigned base
+// offset into raw wire-format batch bytes atomically with the append.
+func (s *Segment) AppendBatchWith(count int32, attrs byte, payload []byte, onBase func(base int64)) (int64, error) {
+	if count < 1 {
+		return 0, fmt.Errorf("batch record count must be >= 1, got %d", count)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.size >= s.maxSize {
+		return 0, fmt.Errorf("segment is full (size: %d, maxSize: %d)", s.size, s.maxSize)
+	}
+
+	base := s.nextOffset
+	if onBase != nil {
+		onBase(base)
+	}
+	return s.appendEnvelopeLocked(EncodeBatchRecord(base, count, attrs, payload), base, int64(count))
 }

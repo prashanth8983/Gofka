@@ -355,20 +355,63 @@ func (l *Log) AppendKeyedWithAttrs(key, value []byte, attrs byte) (int64, error)
 		return 0, err
 	}
 
-	if err := l.applyFlushPolicyLocked(); err != nil {
+	if err := l.applyFlushPolicyLocked(1); err != nil {
 		return 0, err
 	}
 
 	return offset, nil
 }
 
-// AppendEnvelope appends a pre-encoded record envelope verbatim. Used by
-// replication followers copying records from the leader: the envelope's
-// magic byte is validated and its embedded offset must equal the current log
-// end offset (an offset ahead of or behind the LEO is an error). nextOffset
-// advances to the embedded offset + 1.
+// AppendBatch appends one BATCH envelope covering count logical offsets: the
+// batch is assigned base = the current log end offset, occupies
+// [base, base+count), and advances the LEO by count. The payload is opaque to
+// the log layer (callers store Gofka-framed records or raw Kafka wire
+// batches). One lock acquisition, one write and one index operation cover the
+// whole batch; the flush policy counts count records. Batch appends are
+// rejected on compacted logs (CleanupPolicy "compact") because compaction
+// cannot inspect keys inside an opaque batch payload.
+func (l *Log) AppendBatch(count int32, attrs byte, payload []byte) (baseOffset int64, err error) {
+	if count < 1 {
+		return 0, fmt.Errorf("batch record count must be >= 1, got %d", count)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.closed {
+		return 0, fmt.Errorf("log is closed")
+	}
+	if l.config.CleanupPolicy == CleanupPolicyCompact {
+		return 0, fmt.Errorf("batch records are not supported on compacted logs (cleanup policy %q)", CleanupPolicyCompact)
+	}
+
+	if l.shouldRollLocked() {
+		if err := l.rollLocked(); err != nil {
+			return 0, err
+		}
+	}
+
+	base, err := l.activeSegment.AppendBatch(count, attrs, payload)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := l.applyFlushPolicyLocked(int64(count)); err != nil {
+		return 0, err
+	}
+
+	return base, nil
+}
+
+// AppendEnvelope appends a pre-encoded record envelope (plain or batch)
+// verbatim. Used by replication followers copying records from the leader:
+// the envelope's magic byte is validated and its embedded (base) offset must
+// equal the current log end offset (an offset ahead of or behind the LEO is
+// an error — a batch base inside previously appended records is "behind").
+// nextOffset advances to the embedded offset + span (1 for plain records,
+// count for batch envelopes).
 func (l *Log) AppendEnvelope(envelope []byte) (int64, error) {
-	embOffset, _, _, err := DecodeRecord(envelope)
+	embOffset, span, attrs, err := envelopeHeader(envelope)
 	if err != nil {
 		return 0, err
 	}
@@ -378,6 +421,9 @@ func (l *Log) AppendEnvelope(envelope []byte) (int64, error) {
 
 	if l.closed {
 		return 0, fmt.Errorf("log is closed")
+	}
+	if IsBatch(attrs) && l.config.CleanupPolicy == CleanupPolicyCompact {
+		return 0, fmt.Errorf("batch records are not supported on compacted logs (cleanup policy %q)", CleanupPolicyCompact)
 	}
 
 	leo := l.activeSegment.NextOffset()
@@ -399,18 +445,18 @@ func (l *Log) AppendEnvelope(envelope []byte) (int64, error) {
 		return 0, err
 	}
 
-	if err := l.applyFlushPolicyLocked(); err != nil {
+	if err := l.applyFlushPolicyLocked(span); err != nil {
 		return 0, err
 	}
 
 	return offset, nil
 }
 
-// applyFlushPolicyLocked counts an append against FlushEveryMessages and
-// fsyncs the active segment when the threshold is crossed. Caller must hold
-// l.mu.
-func (l *Log) applyFlushPolicyLocked() error {
-	l.appendsSinceFlush++
+// applyFlushPolicyLocked counts n appended records against
+// FlushEveryMessages (a batch envelope counts its record count) and fsyncs
+// the active segment when the threshold is crossed. Caller must hold l.mu.
+func (l *Log) applyFlushPolicyLocked(n int64) error {
+	l.appendsSinceFlush += n
 	if l.config.FlushEveryMessages > 0 && l.appendsSinceFlush >= l.config.FlushEveryMessages {
 		l.appendsSinceFlush = 0
 		if err := l.activeSegment.Sync(); err != nil {
@@ -455,16 +501,19 @@ func (l *Log) rollLocked() error {
 
 // Read reads the VALUE of the record at a given offset. Returns
 // ErrOffsetCompacted if the record at that offset was removed by compaction;
-// callers can skip forward (e.g. via ReadValues) in that case.
+// callers can skip forward (e.g. via ReadValues) in that case. Returns
+// ErrInsideBatch if the offset is covered by a batch envelope — single-record
+// reads never explode batches; use ReadEnvelopesFrom.
 func (l *Log) Read(offset int64) ([]byte, error) {
 	_, value, err := l.ReadRecord(offset)
 	return value, err
 }
 
 // ReadRecord reads the key and value of the record at a given offset.
-// Returns ErrOffsetCompacted if the record was removed by compaction.
-// Offsets below the local base offset are served from the remote tier when
-// tiered storage is enabled.
+// Returns ErrOffsetCompacted if the record was removed by compaction, and
+// ErrInsideBatch if the offset is covered by a batch envelope (including the
+// batch's base offset). Offsets below the local base offset are served from
+// the remote tier when tiered storage is enabled.
 func (l *Log) ReadRecord(offset int64) (key, value []byte, err error) {
 	if k, v, handled, rerr := l.readRecordRemote(offset); handled {
 		return k, v, rerr
@@ -493,7 +542,9 @@ func (l *Log) ReadRecord(offset int64) (key, value []byte, err error) {
 // maxBytes of payload (at least one record is always returned when data is
 // available). It returns whole record ENVELOPES — suitable for verbatim
 // replication between brokers via AppendEnvelope — plus the next offset to
-// read. Offsets compacted away are skipped.
+// read. Offsets compacted away are skipped. When startOffset falls anywhere
+// inside a batch envelope's [base, base+count) span, the WHOLE batch envelope
+// is returned first (callers slice logically).
 func (l *Log) ReadBatch(startOffset int64, maxBytes int64) ([][]byte, int64, error) {
 	if envelopes, next, handled, err := l.readBatchTiered(startOffset, maxBytes); handled {
 		return envelopes, next, err
@@ -506,7 +557,9 @@ func (l *Log) ReadBatch(startOffset int64, maxBytes int64) ([][]byte, int64, err
 
 // ReadValues reads a batch of record VALUES starting from the given offset,
 // for consumers. Offset holes left by compaction are skipped. Returns the
-// values and the next offset to read.
+// values and the next offset to read. ReadValues only supports plain records:
+// encountering a batch envelope returns an error — logs containing batch
+// records must be consumed via ReadEnvelopesFrom.
 func (l *Log) ReadValues(startOffset int64, maxBytes int64) ([][]byte, int64, error) {
 	envelopes, nextOffset, err := l.ReadBatch(startOffset, maxBytes)
 	if err != nil {
@@ -515,6 +568,9 @@ func (l *Log) ReadValues(startOffset int64, maxBytes int64) ([][]byte, int64, er
 
 	values := make([][]byte, 0, len(envelopes))
 	for _, env := range envelopes {
+		if attrs, aerr := PeekAttrs(env); aerr == nil && IsBatch(attrs) {
+			return values, nextOffset, fmt.Errorf("log contains batch records: ReadValues cannot decode them, use ReadEnvelopesFrom")
+		}
 		_, _, value, err := DecodeRecord(env)
 		if err != nil {
 			return values, nextOffset, err
@@ -522,6 +578,66 @@ func (l *Log) ReadValues(startOffset int64, maxBytes int64) ([][]byte, int64, er
 		values = append(values, value)
 	}
 	return values, nextOffset, nil
+}
+
+// Envelope is the logical view of one stored record envelope, unifying plain
+// records (Count == 1, Key/Value as written) and batch records (Count > 1 or
+// IsBatch(Attrs): BaseOffset is the batch base, Value is the opaque batch
+// payload, Key is nil). Raw is the verbatim on-disk envelope (suitable for
+// AppendEnvelope replication); Key/Value alias Raw.
+type Envelope struct {
+	BaseOffset int64
+	Count      int32
+	Attrs      byte
+	Key        []byte
+	Value      []byte
+	Raw        []byte
+}
+
+// ReadEnvelopesFrom reads consecutive envelopes starting from the envelope
+// covering startOffset, up to maxBytes of envelope payload (at least one
+// envelope is returned when data is available), parsed into the unified
+// Envelope form. When startOffset falls inside a batch's [base, base+count)
+// span, the containing batch envelope is returned first — callers slice
+// logically. Returns the envelopes and the next offset to read. Like
+// ReadBatch, it serves offsets below the local base from the remote tier
+// when tiered storage is enabled.
+func (l *Log) ReadEnvelopesFrom(startOffset int64, maxBytes int64) ([]Envelope, int64, error) {
+	raws, nextOffset, err := l.ReadBatch(startOffset, maxBytes)
+	if err != nil {
+		return nil, nextOffset, err
+	}
+
+	envelopes := make([]Envelope, 0, len(raws))
+	for _, raw := range raws {
+		env, perr := parseEnvelope(raw)
+		if perr != nil {
+			return envelopes, nextOffset, perr
+		}
+		envelopes = append(envelopes, env)
+	}
+	return envelopes, nextOffset, nil
+}
+
+// parseEnvelope converts a raw on-disk envelope into the unified Envelope
+// form. Key and Value alias raw.
+func parseEnvelope(raw []byte) (Envelope, error) {
+	attrs, err := PeekAttrs(raw)
+	if err != nil {
+		return Envelope{}, err
+	}
+	if IsBatch(attrs) {
+		base, count, attrs, payload, err := DecodeBatchHeader(raw)
+		if err != nil {
+			return Envelope{}, err
+		}
+		return Envelope{BaseOffset: base, Count: count, Attrs: attrs, Value: payload, Raw: raw}, nil
+	}
+	offset, attrs, key, value, err := DecodeRecordWithAttrs(raw)
+	if err != nil {
+		return Envelope{}, err
+	}
+	return Envelope{BaseOffset: offset, Count: 1, Attrs: attrs, Key: key, Value: value, Raw: raw}, nil
 }
 
 // readEnvelopesLocked walks segments from the one containing startOffset,
@@ -576,7 +692,13 @@ func (l *Log) readEnvelopesLocked(startOffset int64, maxBytes int64) ([][]byte, 
 
 // TruncateTo discards all records at and above the given offset. Segments
 // entirely above the offset are deleted; the segment containing it is
-// truncated in place. Used by followers reconciling with a new leader.
+// truncated in place. An offset that falls INSIDE a batch envelope's
+// [base, base+count) span truncates the WHOLE batch: the effective truncation
+// point moves down to the batch base (the log layer never splits a batch; in
+// practice replication truncates at batch boundaries because followers
+// replicate whole envelopes). Epoch-checkpoint entries are pruned from the
+// effective truncation point. Used by followers reconciling with a new
+// leader.
 func (l *Log) TruncateTo(offset int64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -614,15 +736,22 @@ func (l *Log) TruncateTo(offset int64) error {
 
 	last := l.segments[len(l.segments)-1]
 	l.activeSegment = last
+	prunePoint := offset
 	if last.NextOffset() > offset {
 		if err := last.TruncateTo(offset); err != nil {
 			return err
+		}
+		// A mid-batch target truncates the whole batch, moving the effective
+		// truncation point down to the batch base; epoch history must be
+		// pruned from there, not from the requested offset.
+		if leo := last.NextOffset(); leo < prunePoint {
+			prunePoint = leo
 		}
 	}
 
 	// Drop leader-epoch history that starts at or beyond the truncation point.
 	if l.epochs != nil {
-		_ = l.epochs.TruncateFrom(offset)
+		_ = l.epochs.TruncateFrom(prunePoint)
 	}
 	return nil
 }
@@ -745,4 +874,40 @@ func (l *Log) Size() int64 {
 		total += s.Size()
 	}
 	return total
+}
+
+// AppendBatchWith is AppendBatch with an onBase hook invoked after the base
+// offset is assigned and before the bytes are written (see
+// Segment.AppendBatchWith).
+func (l *Log) AppendBatchWith(count int32, attrs byte, payload []byte, onBase func(base int64)) (int64, error) {
+	if count < 1 {
+		return 0, fmt.Errorf("batch record count must be >= 1, got %d", count)
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.closed {
+		return 0, fmt.Errorf("log is closed")
+	}
+	if l.config.CleanupPolicy == CleanupPolicyCompact {
+		return 0, fmt.Errorf("batch records are not supported on compacted logs (cleanup policy %q)", CleanupPolicyCompact)
+	}
+
+	if l.shouldRollLocked() {
+		if err := l.rollLocked(); err != nil {
+			return 0, err
+		}
+	}
+
+	base, err := l.activeSegment.AppendBatchWith(count, attrs, payload, onBase)
+	if err != nil {
+		return 0, err
+	}
+
+	if err := l.applyFlushPolicyLocked(int64(count)); err != nil {
+		return 0, err
+	}
+
+	return base, nil
 }
