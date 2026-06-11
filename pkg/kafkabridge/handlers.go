@@ -47,8 +47,10 @@ var apiKeysOrdered = []int16{apiProduce, apiFetch, apiListOffsets, apiMetadata, 
 
 // handleRequest parses one request frame (without the 4-byte size) and
 // returns the full response (correlation id + body). A non-nil error means
-// the connection should be dropped.
-func (s *Server) handleRequest(payload []byte) ([]byte, error) {
+// the connection should be dropped. cancel is the per-connection teardown
+// signal (closed when the client disconnects) so blocking handlers — fetch
+// long-polls — can abort early.
+func (s *Server) handleRequest(payload []byte, cancel <-chan struct{}) ([]byte, error) {
 	r := &reader{buf: payload}
 	apiKey := r.int16()
 	apiVersion := r.int16()
@@ -84,7 +86,7 @@ func (s *Server) handleRequest(payload []byte) ([]byte, error) {
 	case apiProduce:
 		body = s.handleProduce(apiVersion, r)
 	case apiFetch:
-		body = s.handleFetch(apiVersion, r)
+		body = s.handleFetch(apiVersion, r, cancel)
 	case apiListOffsets:
 		body = s.handleListOffsets(apiVersion, r)
 	case apiInitProducerID:
@@ -288,6 +290,13 @@ func (s *Server) producePartition(topic string, partition int32, records []byte)
 	if len(records) == 0 {
 		return errNone, -1
 	}
+	// Zero-re-encode fast path: hand the producer's batch bytes to the
+	// backend verbatim (no record decode, no decompress, no re-encode).
+	if bb, ok := s.backend.(BatchBackend); ok {
+		if code, base, handled := s.produceRawBatch(bb, topic, partition, records); handled {
+			return code, base
+		}
+	}
 	batches, err := decodeRecordBatches(records)
 	if err != nil {
 		switch {
@@ -315,6 +324,32 @@ func (s *Server) producePartition(topic string, partition int32, records []byte)
 		}
 	}
 	return errNone, baseOffset
+}
+
+// produceRawBatch attempts the BatchBackend fast path for one partition's
+// records section. It applies only to a single well-formed v2 batch (the
+// overwhelmingly common shape: modern producers send exactly one batch per
+// partition per request). handled=false means the caller must fall back to
+// the per-record path, which also produces the precise error code for
+// structurally bad input. A CRC mismatch is rejected here directly — the
+// slow path would reject it too, but without re-hashing twice.
+func (s *Server) produceRawBatch(bb BatchBackend, topic string, partition int32, records []byte) (code int16, baseOffset int64, handled bool) {
+	batches, err := ValidateAndSliceBatches(records)
+	if err != nil || len(batches) != 1 {
+		return 0, 0, false
+	}
+	b := batches[0]
+	if !b.CRCOk {
+		return errCorruptMessage, -1, true
+	}
+	base, err := bb.ProduceRawBatch(topic, partition, b)
+	if err != nil {
+		if errors.Is(err, ErrUnknownTopicOrPartition) {
+			return errUnknownTopicOrPartition, -1, true
+		}
+		return errUnknownServerError, -1, true
+	}
+	return errNone, base, true
 }
 
 // copyBytes detaches a slice that aliases the request buffer, preserving
@@ -354,7 +389,7 @@ type fetchPartResult struct {
 	batch         []byte
 }
 
-func (s *Server) handleFetch(version int16, r *reader) []byte {
+func (s *Server) handleFetch(version int16, r *reader, cancel <-chan struct{}) []byte {
 	// Request (v4-v6): replica_id INT32, max_wait_ms INT32, min_bytes
 	// INT32, max_bytes INT32, isolation_level INT8, topics ARRAY[name,
 	// partitions ARRAY[partition INT32, fetch_offset INT64,
@@ -396,8 +431,12 @@ func (s *Server) handleFetch(version int16, r *reader) []byte {
 	deadline := time.Now().Add(maxWait)
 
 	// Simple long-poll: re-collect until minBytes is satisfied, the wait
-	// expires, or the server shuts down.
+	// expires, the server shuts down, or the client disconnects (cancel).
+	// On shutdown/disconnect the latest collected results are returned —
+	// they are always valid, and the response usually has nowhere to go
+	// anyway.
 	var results [][]fetchPartResult
+poll:
 	for {
 		results = results[:0]
 		total := 0
@@ -415,7 +454,9 @@ func (s *Server) handleFetch(version int16, r *reader) []byte {
 		}
 		select {
 		case <-s.done:
-			return nil
+			break poll
+		case <-cancel:
+			break poll
 		case <-time.After(fetchPollInterval):
 		}
 	}
@@ -443,16 +484,29 @@ func (s *Server) handleFetch(version int16, r *reader) []byte {
 
 func (s *Server) fetchPartition(topic string, pq fetchPartReq) fetchPartResult {
 	res := fetchPartResult{index: pq.index, highWatermark: -1, logStart: 0}
+
+	// Zero-re-encode fast path: stored raw batches go onto the wire
+	// verbatim (original CRCs, original compression), concatenated up to
+	// the partition's max bytes. The first batch may start below the
+	// requested offset — standard Kafka semantics; clients (incl. kgo)
+	// skip records below the offset they asked for.
+	if bb, ok := s.backend.(BatchBackend); ok {
+		batches, hw, err := bb.FetchRawBatches(topic, pq.index, pq.fetchOffset, pq.maxBytes)
+		if err != nil {
+			res.errCode = fetchErrCode(err)
+			return res
+		}
+		res.highWatermark = hw
+		if ls, lerr := s.backend.EarliestOffset(topic, pq.index); lerr == nil {
+			res.logStart = ls
+		}
+		res.batch = AssembleFetchRecords(batches)
+		return res
+	}
+
 	recs, hw, err := s.backend.Fetch(topic, pq.index, pq.fetchOffset, pq.maxBytes)
 	if err != nil {
-		switch {
-		case errors.Is(err, ErrUnknownTopicOrPartition):
-			res.errCode = errUnknownTopicOrPartition
-		case errors.Is(err, ErrOffsetOutOfRange):
-			res.errCode = errOffsetOutOfRange
-		default:
-			res.errCode = errUnknownServerError
-		}
+		res.errCode = fetchErrCode(err)
 		return res
 	}
 	res.highWatermark = hw
@@ -463,6 +517,18 @@ func (s *Server) fetchPartition(topic string, pq fetchPartReq) fetchPartResult {
 		res.batch = encodeRecordBatch(recs)
 	}
 	return res
+}
+
+// fetchErrCode maps backend fetch errors onto Kafka error codes.
+func fetchErrCode(err error) int16 {
+	switch {
+	case errors.Is(err, ErrUnknownTopicOrPartition):
+		return errUnknownTopicOrPartition
+	case errors.Is(err, ErrOffsetOutOfRange):
+		return errOffsetOutOfRange
+	default:
+		return errUnknownServerError
+	}
 }
 
 // ---------------------------------------------------------------- ListOffsets

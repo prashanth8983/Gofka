@@ -281,3 +281,25 @@ func takeVarintBytes(data []byte) ([]byte, []byte, error) {
 	}
 	return data[:l], data[l:], nil
 }
+
+// EncodeBatch encodes records into a single uncompressed v2 record batch.
+// Exported for backends that synthesize wire batches from non-Kafka-native
+// storage (e.g. serving a topic written by Gofka's own clients).
+func EncodeBatch(recs []Record) []byte { return encodeRecordBatch(recs) }
+
+// DecodeBatchRecords flattens one or more concatenated v2 record batches
+// into records with absolute offsets, decompressing as needed. Exported for
+// the broker's native consume path to explode stored Kafka-wire batches.
+func DecodeBatchRecords(data []byte) ([]Record, error) {
+	batches, err := decodeRecordBatches(data)
+	if err != nil {
+		return nil, err
+	}
+	var out []Record
+	for _, b := range batches {
+		for _, r := range b.records {
+			out = append(out, Record{Offset: b.baseOffset + int64(r.offsetDelta), Key: r.key, Value: r.value})
+		}
+	}
+	return out, nil
+}

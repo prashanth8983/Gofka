@@ -22,6 +22,7 @@
 package kafkabridge
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -78,6 +79,20 @@ var (
 // maxFrameSize bounds a single request frame (100 MiB, matching Kafka's
 // default socket.request.max.bytes order of magnitude).
 const maxFrameSize = 100 << 20
+
+// Connection pipelining parameters.
+const (
+	// pipelineDepth bounds how many parsed-but-unanswered requests a
+	// single connection may have in flight. franz-go keeps up to 5
+	// produce requests in flight per connection by default; 16 leaves
+	// headroom for mixed produce+fetch pipelines without unbounded
+	// per-connection memory.
+	pipelineDepth = 16
+	// connBufSize sizes the per-connection bufio.Reader/Writer (64 KiB),
+	// eliminating tiny-read syscalls for the 4-byte frame headers and
+	// batching small responses into a single write syscall.
+	connBufSize = 64 << 10
+)
 
 // Server serves the Kafka wire protocol over a listener.
 type Server struct {
@@ -174,36 +189,116 @@ func Serve(l net.Listener, b Backend) error {
 	return NewServer(b).Serve(l)
 }
 
-// serveConn processes request frames sequentially (responses are therefore
-// naturally returned in request order, as the Kafka protocol requires).
+// serveConn processes one client connection with request pipelining:
+//
+//	reader goroutine --> reqCh (depth pipelineDepth) --> handler (this
+//	goroutine) --> respCh --> writer goroutine (bufio, flushed when idle)
+//
+// The single handler goroutine preserves Kafka's required in-order
+// responses per connection and avoids cross-request races in backends,
+// while the decoupled reader removes the client->server request gap
+// (clients such as franz-go keep several requests in flight) and the
+// buffered writer coalesces small responses into one write syscall: it is
+// flushed only when the response queue is momentarily empty.
+//
+// Teardown: any of {client EOF / malformed frame / write error / server
+// Close} tears the connection down. The reader exits on read error or
+// when the writer dies (writerGone); the handler exits when reqCh closes
+// or on handler/writer error; the writer exits when respCh closes or on
+// write error. serveConn returns only after all three are done, so no
+// goroutines leak even on abrupt mid-pipeline disconnects.
 func (s *Server) serveConn(conn net.Conn) {
 	defer conn.Close()
-	sizeBuf := make([]byte, 4)
-	for {
-		if _, err := io.ReadFull(conn, sizeBuf); err != nil {
-			return // client went away (or Close tore the conn down)
+
+	reqCh := make(chan []byte, pipelineDepth)
+	respCh := make(chan []byte, pipelineDepth)
+	readerGone := make(chan struct{}) // closed when the reader goroutine exits
+	writerGone := make(chan struct{}) // closed when the writer goroutine exits
+
+	// Reader: parse length-prefixed frames off a buffered conn and hand
+	// the payloads (header+body, size stripped) to the handler in order.
+	go func() {
+		defer close(readerGone)
+		defer close(reqCh)
+		br := bufio.NewReaderSize(conn, connBufSize)
+		sizeBuf := make([]byte, 4)
+		for {
+			if _, err := io.ReadFull(br, sizeBuf); err != nil {
+				return // client went away (or Close tore the conn down)
+			}
+			size := int32(binary.BigEndian.Uint32(sizeBuf))
+			if size <= 0 || size > maxFrameSize {
+				return
+			}
+			// A fresh buffer per request: it is handed to the handler
+			// (and possibly retained by a BatchBackend) and never
+			// reused by the bridge.
+			payload := make([]byte, size)
+			if _, err := io.ReadFull(br, payload); err != nil {
+				return
+			}
+			select {
+			case reqCh <- payload:
+			case <-writerGone:
+				return
+			case <-s.done:
+				return
+			}
 		}
-		size := int32(binary.BigEndian.Uint32(sizeBuf))
-		if size <= 0 || size > maxFrameSize {
-			return
+	}()
+
+	// Writer: frame and write responses in arrival (= request) order.
+	// Flush only when the queue is drained, so a burst of pipelined
+	// responses shares one syscall.
+	go func() {
+		defer close(writerGone)
+		bw := bufio.NewWriterSize(conn, connBufSize)
+		sizeBuf := make([]byte, 4)
+		for resp := range respCh {
+			binary.BigEndian.PutUint32(sizeBuf, uint32(len(resp)))
+			if _, err := bw.Write(sizeBuf); err != nil {
+				return
+			}
+			if _, err := bw.Write(resp); err != nil {
+				return
+			}
+			if len(respCh) == 0 {
+				if err := bw.Flush(); err != nil {
+					return
+				}
+			}
 		}
-		payload := make([]byte, size)
-		if _, err := io.ReadFull(conn, payload); err != nil {
-			return
-		}
-		resp, err := s.handleRequest(payload)
+		bw.Flush()
+	}()
+
+	// Handler: strictly serial, strictly in request order. readerGone
+	// doubles as a per-connection cancel signal so fetch long-polls
+	// abort promptly once the client is gone.
+handle:
+	for payload := range reqCh {
+		resp, err := s.handleRequest(payload, readerGone)
 		if err != nil {
 			// Unparseable request or unsupported API: drop the
 			// connection, like Kafka does for malformed frames.
-			return
+			break handle
 		}
-		frame := make([]byte, 4+len(resp))
-		binary.BigEndian.PutUint32(frame[:4], uint32(len(resp)))
-		copy(frame[4:], resp)
-		if _, err := conn.Write(frame); err != nil {
-			return
+		select {
+		case respCh <- resp:
+		case <-writerGone:
+			break handle
 		}
 	}
+
+	// Orderly teardown: let the writer drain queued responses, then
+	// unblock and reap the reader.
+	close(respCh)
+	<-writerGone
+	conn.Close() // unblocks a reader stuck in ReadFull
+	for range reqCh {
+		// Discard requests the handler never took, so a reader blocked
+		// on a full reqCh can exit.
+	}
+	<-readerGone
 }
 
 // nextProducerID hands out synthetic producer ids for InitProducerId.
