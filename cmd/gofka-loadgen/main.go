@@ -28,8 +28,52 @@ func main() {
 		maxVer    = flag.Bool("cap-versions", false, "cap API versions to 2.3 (required for Gofka's bridge)")
 		doConsume = flag.Bool("consume", true, "consume the records back after producing")
 		label     = flag.String("label", "", "label for the report line")
+		mode      = flag.String("mode", "throughput", "throughput|latency|fanout|mixed|partitions|compressed|rate|backlog|burst|soak")
+		consumers = flag.Int("consumers", 3, "fan-out consumer count (mode=fanout)")
+		duration  = flag.Duration("duration", 30*time.Second, "run length (mode=mixed|rate|soak)")
+		parts     = flag.Int("partitions", 16, "partition count (mode=partitions)")
+		native    = flag.String("native-addr", "", "Gofka native address for multi-partition topic creation")
+
+		target      = flag.Int("target", 100000, "target msgs/s for open-loop pacing (mode=rate|soak)")
+		consumeRate = flag.Bool("consume-rate", false, "tail a consumer during the run and report consume rate (mode=rate)")
+		e2e         = flag.Bool("e2e", false, "stamp the schedule time into the first 8 value bytes; consumer reports end-to-end latency (mode=rate, requires -consume-rate and -size>=8)")
+		dropCaches  = flag.Bool("drop-caches", false, "drop the OS page cache between produce and catch-up read (Linux + root/privileged only; skipped with a warning elsewhere) (mode=backlog)")
+		burstOn     = flag.Duration("burst-on", 5*time.Second, "burst (max-rate) phase length (mode=burst)")
+		burstOff    = flag.Duration("burst-off", 5*time.Second, "idle phase length between bursts (mode=burst)")
+		cycles      = flag.Int("cycles", 3, "number of burst cycles (mode=burst)")
+		interval    = flag.Duration("interval", 30*time.Second, "per-interval reporting period (mode=soak)")
 	)
 	flag.Parse()
+
+	switch *mode {
+	case "rate":
+		runRate(*label, *brokers, *topic, *target, *duration, *size, *acks, *maxVer, *consumeRate, *e2e)
+		return
+	case "backlog":
+		runBacklog(*label, *brokers, *topic, *msgs, *size, *maxVer, *dropCaches)
+		return
+	case "burst":
+		runBurst(*label, *brokers, *topic, *size, *burstOn, *burstOff, *cycles, *acks, *maxVer)
+		return
+	case "soak":
+		runSoak(*label, *brokers, *topic, *target, *size, *duration, *interval, *acks, *maxVer)
+		return
+	case "latency":
+		runLatency(*label, *brokers, *topic, *msgs, *size, *acks, *maxVer)
+		return
+	case "fanout":
+		runFanout(*label, *brokers, *topic, *msgs, *size, *consumers, *maxVer)
+		return
+	case "mixed":
+		runMixed(*label, *brokers, *topic, *size, *duration, *maxVer)
+		return
+	case "partitions":
+		runPartitions(*label, *brokers, *topic, *msgs, *size, *parts, *maxVer, *native)
+		return
+	case "compressed":
+		runCompressed(*label, *brokers, *topic, *msgs, *size, *maxVer)
+		return
+	}
 
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(*brokers),
