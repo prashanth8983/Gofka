@@ -1,6 +1,14 @@
 # Gofka
 
-A distributed message broker in Go, inspired by Kafka but simpler to run.
+[![CI](https://github.com/prashanth8983/Gofka/actions/workflows/go.yml/badge.svg)](https://github.com/prashanth8983/Gofka/actions/workflows/go.yml)
+
+A distributed message broker in Go, inspired by Kafka but simpler to run — and
+[measurably faster at producing](#performance) on the same hardware.
+
+**Status:** `1.0.0-rc1` — production-grade code (replication, transactions,
+security, crash recovery, [extensive tests](#performance)), pre-production
+operational maturity: it has not yet accumulated real-world mileage. See
+[CHANGELOG.md](CHANGELOG.md).
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
@@ -29,6 +37,7 @@ Every broker embeds the Raft-based controller — there is a single binary,
 ## What it does
 
 - **No ZooKeeper** - Uses built-in Raft for metadata (like Kafka KRaft); data replication is fetch-based between brokers, Raft carries metadata only
+- **Batch-native storage** - A producer batch is stored as ONE log record spanning N offsets (one lock acquisition, one write, one index entry per batch); Kafka-protocol batches are persisted **verbatim** — the broker stamps the base offset into the 8 bytes the v2 batch CRC deliberately excludes, so produces need no re-encode and fetches are served as the exact bytes the producer sent (original CRCs, original compression)
 - **Crash-safe storage** - Recovery scan on startup truncates torn writes, rebuilds indexes, and resumes offsets; configurable fsync policy; size/time-based retention or per-key log compaction (keyed records, tombstones), per-topic config (`retention.ms`, `cleanup.policy`, `segment.bytes`, ...)
 - **Real replication semantics** - Per-replica progress tracking, high-watermark = min(ISR log end offsets) with crash-safe HW checkpoints, `acks=all` blocks until the ISR has the record, leader-epoch fencing of stale leaders, precise epoch-based divergence truncation (OffsetForLeaderEpoch), automatic leader re-election when a broker dies
 - **Idempotent producer** - Producer ID + per-partition sequence numbers; retries never duplicate
@@ -36,7 +45,8 @@ Every broker embeds the Raft-based controller — there is a single binary,
 - **Security** - TLS (client + inter-broker gRPC, optional mTLS), SASL/PLAIN and SCRAM-SHA-256 authentication with per-user ACLs (`produce`/`consume`/`admin` per topic pattern), per-principal produce/fetch byte-rate quotas
 - **Monitoring** - Prometheus metrics (consumer lag, under-replicated partitions, high-watermarks, Raft state) + liveness/readiness checks with real disk usage
 - **Transactions (scoped)** - A transaction coordinator on an internal compacted `__gofka_txn` topic, producer epochs with zombie fencing, commit/abort control records, last-stable-offset tracking and `read_committed` consumption — enough for exactly-once consume-transform-produce, with documented simplifications vs Kafka ([docs/transactions.md](docs/transactions.md))
-- **Kafka client compatibility (scoped)** - An optional Kafka wire-protocol listener (`--kafka.addr`) lets real Kafka clients (franz-go, librdkafka/kcat) produce and consume via direct partition assignment: Produce v3–7, Fetch v4–6, ListOffsets v1–2, Metadata v1–4, ApiVersions v0–2, InitProducerId v0–1; no Kafka-protocol consumer groups or transactions ([docs/kafka-compat.md](docs/kafka-compat.md))
+- **Kafka client compatibility (scoped)** - An optional Kafka wire-protocol listener (`--kafka.addr`) lets real Kafka clients (franz-go, librdkafka/kcat) produce and consume via direct partition assignment: Produce v3–7, Fetch v4–6, ListOffsets v1–2, Metadata v1–4, ApiVersions v0–2, InitProducerId v0–1; requests are pipelined per connection with in-order responses; no Kafka-protocol consumer groups or transactions ([docs/kafka-compat.md](docs/kafka-compat.md))
+- **Compression** - gzip and snappy codecs on the native client (per-message, size-gated); Kafka-protocol batches keep whatever codec the producer used, end to end, without server-side recompression
 - **Tiered storage** - Per-topic opt-in (`remote.storage.enable`) offload of closed segments to a remote tier (filesystem-backed reference implementation; the `RemoteStorage` interface fits object stores), local disk bounded by `local.retention.ms`/`local.retention.bytes`, old reads served transparently from the remote tier
 - **Rack awareness + follower fetch** - `--rack` tags each broker with a failure domain; topic placement spreads each partition's replicas across racks, and consumers with `ClientRack`/`PreferClosestReplica` fetch from a same-rack in-sync follower, KIP-392 style (follower reads are capped at the follower's own high watermark)
 - **Streams & Connect (scoped)** - In-repo stream-processing DSL (`pkg/streams`: Filter/Map/SelectKey/Branch/Aggregate into changelog-backed tables) and a single-process connector runtime (`pkg/connect`: file source/sink shipped), both at-least-once ([docs/streams-connect.md](docs/streams-connect.md))
@@ -181,21 +191,30 @@ Producer                          Broker                         Consumer
 gofka/
 ├── cmd/
 │   ├── gofka-broker/      # The broker binary (embeds the Raft controller)
+│   ├── gofka-loadgen/     # Kafka-protocol load generator (benchmarks Gofka AND Kafka)
 │   └── gofka-passwd/      # Generates --sasl.users file entries
+├── api/                   # Protobuf definitions (native protocol)
 ├── pkg/
 │   ├── broker/            # Core broker logic, replication, coordinator, txn coordinator
 │   ├── client/            # Go client (producer, consumer, admin)
+│   ├── compression/       # gzip / snappy codecs
 │   ├── connect/           # Connector runtime (file source/sink shipped)
+│   ├── crc/               # Checksums
 │   ├── kafkabridge/       # Kafka wire-protocol bridge (--kafka.addr)
 │   ├── kraft/             # Raft consensus
-│   ├── log/               # Segment storage, compaction, recovery, tiered storage
+│   ├── log/               # Segment storage, batch envelopes, compaction, recovery, tiering
+│   ├── logger/            # Structured logging (zap)
+│   ├── metadata/          # Replicated cluster metadata store
+│   ├── metrics/           # Prometheus metrics
 │   ├── network/           # Wire protocol server
 │   ├── security/          # TLS, SASL (PLAIN / SCRAM-SHA-256), ACLs
 │   └── streams/           # Stream-processing DSL (Filter/Map/Aggregate/Table)
 ├── test/
+│   ├── bench/             # End-to-end network benchmarks
 │   └── integration/       # Multi-broker in-process integration tests
 ├── deploy/                # Docker Compose cluster
 ├── docs/                  # operations, transactions, kafka-compat, streams-connect
+├── Dockerfile             # Multi-stage broker image
 └── examples/
     ├── simple-producer/
     └── simple-consumer/
@@ -367,6 +386,61 @@ Key metrics: `gofka_under_replicated_partition`, `gofka_consumer_lag`,
 [docs/operations.md](docs/operations.md) for alerting guidance, failover
 timings and backup procedures.
 
+## Performance
+
+Head-to-head against Apache Kafka 3.8, both brokers in Docker on the same
+8-CPU Linux VM, single broker, single partition, `acks=1`, driven by the
+**same franz-go client** with identical batching (Gofka via its Kafka bridge,
+protocol versions capped to 2.3 for both; uncapped Kafka is ~10% faster than
+capped):
+
+### Produce throughput
+
+| Message size | Gofka | Kafka 3.8 | |
+|---|---|---|---|
+| 100 B | **3.50M msgs/s** (334 MB/s) | 1.84M msgs/s | Gofka 1.9× |
+| 1 KB | **1.04M msgs/s** (1.0 GB/s) | 387K msgs/s | Gofka 2.7× |
+| 10 KB | **217K msgs/s** (2.1 GB/s) | 79K msgs/s | Gofka 2.7× |
+
+### Produce latency (synchronous, one in flight, 5,000 samples, 1 KB)
+
+| | p50 | p99 | worst |
+|---|---|---|---|
+| Gofka | **120 µs** | **950 µs** | 7 ms |
+| Kafka 3.8 | 210 µs | 3.2 ms | 205 ms |
+
+### Consume & other dimensions
+
+| Test | Gofka | Kafka 3.8 |
+|---|---|---|
+| Consume, 1 consumer (1 KB) | 2.00M msgs/s | **2.34M msgs/s** |
+| Consume, 3 consumers fan-out | 2.43M msgs/s | **3.91M msgs/s** |
+| 16-partition produce (warm) | **1.39M msgs/s** | 746K msgs/s |
+| 30 s sustained produce + tail consume | **1.06M msgs/s** | 893K msgs/s |
+
+Honest caveats: this is the single-broker, unreplicated, loopback
+configuration — the one that flatters a lean produce path. Kafka's remaining
+consume lead is `sendfile` (kernel zero-copy). Replicated multi-tenant
+behavior at scale is where Kafka's fifteen years of tuning would push back,
+and those configurations are not yet measured.
+
+Reproduce with the included load generator (drives both systems with one
+client):
+
+```bash
+go build -o build/gofka-loadgen ./cmd/gofka-loadgen
+./build/gofka-loadgen -brokers=localhost:9095 -cap-versions -topic=bench \
+    -msgs=200000 -size=1024 -acks=1          # throughput + consume-back
+./build/gofka-loadgen -mode=latency ...       # sync RTT percentiles
+# other modes: fanout, mixed, partitions, compressed
+```
+
+Micro-benchmarks live next to the code (`go test -bench . ./pkg/...` — 25
+benchmarks across storage, broker, client and bridge) and `test/bench/`
+holds the end-to-end suite. CI runs build + vet + unit, race-detector, and
+the multi-broker integration suite on every push
+([.github/workflows/go.yml](.github/workflows/go.yml)).
+
 ## vs Kafka
 
 | | Gofka | Kafka |
@@ -375,6 +449,10 @@ timings and backup procedures.
 | Dependencies | None | ZooKeeper (or KRaft) |
 | Config | Minimal | Lots |
 | Written in | Go | Java |
+| Produce throughput (same client/host) | **1.9–2.7× faster** | — |
+| Produce p99 latency (unloaded) | **950 µs** | 3.2 ms |
+| Consume throughput | 83–86% of Kafka | **ahead** (sendfile) |
+| Battle-tested in production | No | **15+ years** |
 
 ## Known Limitations & Future Work
 
@@ -386,8 +464,12 @@ timings and backup procedures.
   list.
 - **Kafka bridge is produce/consume only** — no Kafka-protocol consumer
   groups or transactions, no flexible request versions, no zstd; headers are
-  dropped and timestamps are returned as `-1`
+  dropped and timestamps are returned as `-1`; producer ids are accepted but
+  **not deduplicated** (idempotence is enforced on the native protocol only)
   ([docs/kafka-compat.md](docs/kafka-compat.md)).
+- **macOS fsync caveat** — with per-message fsync, darwin's `F_FULLFSYNC`
+  costs ~13 ms per flush and stalls the whole device; the default interval
+  flush policy avoids this, and Linux is unaffected. Benchmark on Linux.
 - **Group membership is coordinator-local** — committed offsets are replicated
   via the internal compacted offsets topic and survive failover; live group
   membership is rebuilt by clients re-joining after a coordinator change.
